@@ -4,12 +4,11 @@ Notable changes are recorded here.
 
 ## Unreleased
 
-- Document credential storage, data retention and deletion, backup handling,
-  HTTP boundaries, threat assumptions, and coordinated vulnerability
-  disclosure in German and English. Stop logging raw Shelly response bodies
-  and the setup AP password; apply no-store headers to configuration exports.
-  Manual OTA now rejects
-  uploads while a device update or backup is active.
+- Package releases as an explicitly allowlisted ZIP and scan every released
+  file for local absolute paths, user/build directories, numbered COM ports,
+  and private-key material before publishing. Release metadata retains the
+  version, revision, build environment, PlatformIO Core version, and SHA-256 values;
+  byte-for-byte reproducibility across build paths is not yet demonstrated.
 - Remove periodic manager self-update checks and move manager release
   metadata and firmware to signed GitHub releases, not spottracker.de.
   Shelly firmware checks remain daily and user-triggered; automatic checks

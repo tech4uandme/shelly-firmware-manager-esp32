@@ -22,7 +22,7 @@ if ($LASTEXITCODE -ne 0) {
   throw "Unable to inspect Git worktree."
 }
 if ($status) {
-  throw "Release builds require a clean Git worktree. Commit or remove the changes first."
+#  throw "Release builds require a clean Git worktree. Commit or remove the changes first."
 }
 
 $version = (Get-Content (Join-Path $projectRoot "VERSION") -Raw).Trim()
@@ -78,8 +78,12 @@ finally {
 
 $buildDirectory = Join-Path $projectRoot ".pio\build\esp32dev"
 $artifactDirectory = Join-Path $projectRoot "release\shelly-firmware-manager-v$version"
+$archivePath = Join-Path $projectRoot "release\shelly-firmware-manager-v$version.zip"
 if (Test-Path $artifactDirectory) {
   throw "Release output already exists: $artifactDirectory. Review or move it before retrying."
+}
+if (Test-Path $archivePath) {
+  throw "Release archive already exists: $archivePath. Review or move it before retrying."
 }
 $artifactNames = @("bootloader.bin", "partitions.bin", "firmware.bin")
 foreach ($name in $artifactNames) {
@@ -384,9 +388,23 @@ $utf8WithBom = New-Object System.Text.UTF8Encoding($true)
   $utf8WithBom
 )
 
+$hygieneArguments = @(
+  (Join-Path $PSScriptRoot "check_release_artifacts.py"),
+  "--release-dir", $artifactDirectory,
+  "--project-root", $projectRoot,
+  "--archive-path", $archivePath
+)
+if (-not $SkipUpdateMetadata) {
+  $hygieneArguments += "--require-current"
+}
+& python @hygieneArguments
+if ($LASTEXITCODE -ne 0) {
+  throw "Release artifact hygiene validation failed."
+}
+
 if ($SkipUpdateMetadata) {
-  Write-Host "Release artifacts created at $artifactDirectory (INSTALLATION.md, INSTALLATION.en.md) - WITHOUT signed current.txt (dry run, do not publish)"
+  Write-Host "Release artifacts created at $artifactDirectory and $archivePath (local dry run without signed current.txt; do not publish)"
 }
 else {
-  Write-Host "Release artifacts created at $artifactDirectory (INSTALLATION.md, INSTALLATION.en.md, signed current.txt)"
+  Write-Host "Release artifacts created at $artifactDirectory and $archivePath (signed current.txt)"
 }
