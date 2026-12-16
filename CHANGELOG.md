@@ -4,6 +4,9 @@ Notable changes are recorded here.
 
 ## Unreleased
 
+- Add pinned CI for native Unity tests, ESP32 builds, repository secret
+  hygiene, and unsigned release dry runs. Release checks now verify manifest
+  revisions and hashes, checksum files, and version-matched release notes.
 - Package releases as an explicitly allowlisted ZIP and scan every released
   file for local absolute paths, user/build directories, numbered COM ports,
   and private-key material before publishing. Release metadata retains the

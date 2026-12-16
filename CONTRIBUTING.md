@@ -20,6 +20,24 @@ zur Annahme.
 
 ### Build, Tests und Pull Requests
 
+Die CI verwendet Python 3.12.8 und PlatformIO Core 6.2.0. Aus einem frischen
+Checkout lassen sich die gleichen Werkzeuge installieren und Prüfungen
+ausführen:
+
+```powershell
+python -m pip install -r requirements-build.txt
+python scripts/check_repository_hygiene.py
+python -m unittest discover --start-directory scripts/tests --pattern "test_*.py" --verbose
+python -m platformio test -e native
+python -m platformio run -e esp32dev
+```
+
+Der native Unity-Test deckt ausgewählte hardwareunabhängige Kernlogik ab.
+Der CI-Release-Trockenlauf baut die Firmware, prüft die freigegebene
+Artefaktliste, Pfade, Manifestwerte und SHA-256-Prüfsummen. Dafür werden
+keine Signaturschlüssel verwendet. Abhängigkeiten und der Upgradeprozess sind
+in [docs/dependency-management.md](docs/dependency-management.md) beschrieben.
+
 Vor einem Pull Request die betroffenen Bereiche prüfen und, soweit für die
 Änderung anwendbar, diese Befehle aus dem Projektstamm ausführen:
 
@@ -89,6 +107,23 @@ release. A pull request is a proposal, not a promise of acceptance.
   process in [SECURITY.md](SECURITY.md).
 
 ### Build, tests, and pull requests
+
+CI uses Python 3.12.8 and PlatformIO Core 6.2.0. Install the same tools and
+run the same checks from a fresh checkout:
+
+```powershell
+python -m pip install -r requirements-build.txt
+python scripts/check_repository_hygiene.py
+python -m unittest discover --start-directory scripts/tests --pattern "test_*.py" --verbose
+python -m platformio test -e native
+python -m platformio run -e esp32dev
+```
+
+The native Unity tests cover selected hardware-independent core logic. The
+CI release dry run builds the firmware and checks the artifact allowlist,
+paths, manifest values, and SHA-256 checksums. It does not use signing keys.
+Dependencies and the upgrade process are documented in
+[docs/dependency-management.md](docs/dependency-management.md).
 
 Before submitting a pull request, inspect the affected areas and, where
 applicable, run these commands from the repository root:

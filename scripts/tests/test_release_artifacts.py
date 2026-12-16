@@ -1,11 +1,12 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 from scripts.check_release_artifacts import (
@@ -27,10 +28,29 @@ class ReleaseArtifactTests(unittest.TestCase):
         for name in REQUIRED_FILES:
             path = self.release_dir / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            if name == "manifest.json":
-                path.write_text(json.dumps({"version": "1.2.3", "buildEnvironment": "esp32dev"}))
-            else:
+            if name in {"bootloader.bin", "firmware.bin", "partitions.bin"}:
                 path.write_bytes(b"approved release content")
+            elif name == "RELEASE-NOTES.md":
+                path.write_text("# Release notes for v1.2.3\n\nFixes and changes.\n")
+            elif name not in {"manifest.json", "SHA256SUMS.txt"}:
+                path.write_bytes(b"approved release content")
+
+        artifact_hashes = {
+            name: hashlib.sha256((self.release_dir / name).read_bytes()).hexdigest()
+            for name in ("bootloader.bin", "firmware.bin", "partitions.bin")
+        }
+        manifest = {
+            "version": "1.2.3",
+            "gitRevision": "0123456789ab",
+            "buildEnvironment": "esp32dev",
+            "board": "esp32-c6-devkitc-1",
+            "platformioCore": "6.2.0",
+            "artifacts": artifact_hashes,
+        }
+        (self.release_dir / "manifest.json").write_text(json.dumps(manifest))
+        (self.release_dir / "SHA256SUMS.txt").write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in artifact_hashes.items())
+        )
 
     def tearDown(self):
         self.temporary_directory.cleanup()
@@ -54,6 +74,45 @@ class ReleaseArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseValidationError, "firmware.elf"):
             validate_release_directory(self.release_dir)
 
+    def test_artifact_hashes_must_match_manifest_and_checksum_file(self):
+        with (self.release_dir / "firmware.bin").open("ab") as firmware:
+            firmware.write(b"changed")
+        with self.assertRaisesRegex(ReleaseValidationError, "SHA-256 does not match firmware.bin"):
+            validate_release_directory(self.release_dir)
+
+    def test_checksum_file_must_match_manifest(self):
+        checksum_file = self.release_dir / "SHA256SUMS.txt"
+        checksum_file.write_text("0" * 64 + "  firmware.bin\n")
+        with self.assertRaisesRegex(ReleaseValidationError, "SHA256SUMS.txt does not match"):
+            validate_release_directory(self.release_dir)
+
+    def test_release_notes_must_match_version(self):
+        (self.release_dir / "RELEASE-NOTES.md").write_text(
+            "# Release notes for v9.9.9\n\nUnrelated notes.\n"
+        )
+        with self.assertRaisesRegex(ReleaseValidationError, "do not match the manifest version"):
+            validate_release_directory(self.release_dir)
+
+    def test_manifest_version_and_revision_must_match_source_checkout(self):
+        source = self.root / "source"
+        source.mkdir()
+        (source / "VERSION").write_text("1.2.3")
+        git_result = Mock(stdout="0123456789ab\n")
+        with patch("scripts.check_release_artifacts.subprocess.run", return_value=git_result):
+            validate_release_directory(self.release_dir, project_root=source)
+
+        with patch(
+            "scripts.check_release_artifacts.subprocess.run",
+            return_value=Mock(stdout="abcdef012345\n"),
+        ):
+            with self.assertRaisesRegex(ReleaseValidationError, "revision does not match"):
+                validate_release_directory(self.release_dir, project_root=source)
+
+        (source / "VERSION").write_text("1.2.4")
+        with patch("scripts.check_release_artifacts.subprocess.run", return_value=git_result):
+            with self.assertRaisesRegex(ReleaseValidationError, "version does not match VERSION"):
+                validate_release_directory(self.release_dir, project_root=source)
+
     def test_local_absolute_paths_are_detected(self):
         for content in (
             rb"C:\Users\alice\Documents\firmware\src\main.cpp",
@@ -66,12 +125,25 @@ class ReleaseArtifactTests(unittest.TestCase):
     def test_personal_ports_and_private_keys_are_detected(self):
         self.assertIn("numbered COM port", scan_content(b"upload_port=COM14"))
         self.assertIn(
+            "recognized credential token",
+            scan_content(b"github_pat_" + b"abcdefghijklmnopqrstuvwxyz0123456789"),
+        )
+        self.assertIn(
             "private-key PEM block",
             scan_content(
                 b"-----BEGIN EC PRIVATE KEY-----\n"
                 b"VGhpcyBpcyBhIGZha2UgcHJpdmF0ZSBrZXkgYmxvY2sgZm9yIHRlc3Rz\n"
                 b"VGhpcyBpcyBhbm90aGVyIGZha2UgcHJpdmF0ZSBrZXkgbGluZQ==\n"
                 b"-----END EC PRIVATE KEY-----"
+            ),
+        )
+        self.assertIn(
+            "private-key PEM block",
+            scan_content(
+                b"-----BEGIN OPENSSH PRIVATE KEY-----\n"
+                b"VGhpcyBpcyBhIGZha2UgcHJpdmF0ZSBrZXkgYmxvY2sgZm9yIHRlc3Rz\n"
+                b"VGhpcyBpcyBhbm90aGVyIGZha2UgcHJpdmF0ZSBrZXkgbGluZQ==\n"
+                b"-----END OPENSSH PRIVATE KEY-----"
             ),
         )
         self.assertEqual(scan_content(b"-----BEGIN EC PRIVATE KEY-----"), [])

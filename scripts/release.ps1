@@ -22,7 +22,11 @@ if ($LASTEXITCODE -ne 0) {
   throw "Unable to inspect Git worktree."
 }
 if ($status) {
-#  throw "Release builds require a clean Git worktree. Commit or remove the changes first."
+  throw "Release builds require a clean Git worktree. Commit or remove the changes first."
+}
+& python (Join-Path $PSScriptRoot "check_repository_hygiene.py")
+if ($LASTEXITCODE -ne 0) {
+  throw "Repository secret hygiene validation failed."
 }
 
 $version = (Get-Content (Join-Path $projectRoot "VERSION") -Raw).Trim()
@@ -76,9 +80,10 @@ finally {
   Pop-Location
 }
 
-$buildDirectory = Join-Path $projectRoot ".pio\build\esp32dev"
-$artifactDirectory = Join-Path $projectRoot "release\shelly-firmware-manager-v$version"
-$archivePath = Join-Path $projectRoot "release\shelly-firmware-manager-v$version.zip"
+$buildDirectory = Join-Path (Join-Path (Join-Path $projectRoot ".pio") "build") "esp32dev"
+$releaseDirectory = Join-Path $projectRoot "release"
+$artifactDirectory = Join-Path $releaseDirectory "shelly-firmware-manager-v$version"
+$archivePath = Join-Path $releaseDirectory "shelly-firmware-manager-v$version.zip"
 if (Test-Path $artifactDirectory) {
   throw "Release output already exists: $artifactDirectory. Review or move it before retrying."
 }
@@ -100,9 +105,9 @@ foreach ($name in $artifactNames) {
 
 $licenseFiles = @(
   "LICENSE",
-  "NOTICE",
-  "LICENSES\LGPL-2.1.txt"
+  "NOTICE"
 )
+$licenseFiles += [System.IO.Path]::Combine("LICENSES", "LGPL-2.1.txt")
 foreach ($name in $licenseFiles) {
   $source = Join-Path $projectRoot $name
   if (-not (Test-Path $source -PathType Leaf)) {
@@ -127,13 +132,31 @@ $manifest = [ordered]@{
   platformioCore = "6.2.0"
   artifacts = $hashes
 }
-$manifest | ConvertTo-Json -Depth 4 |
-  Set-Content -LiteralPath (Join-Path $artifactDirectory "manifest.json") -Encoding UTF8
+$manifestJson = $manifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText(
+  (Join-Path $artifactDirectory "manifest.json"),
+  $manifestJson + [Environment]::NewLine,
+  (New-Object System.Text.UTF8Encoding($false))
+)
 
 $checksums = foreach ($name in $artifactNames) {
   "$($hashes[$name])  $name"
 }
 $checksums | Set-Content -LiteralPath (Join-Path $artifactDirectory "SHA256SUMS.txt") -Encoding ASCII
+
+$changelog = Get-Content -LiteralPath (Join-Path $projectRoot "CHANGELOG.md") -Raw
+$releaseNotesPattern = "(?ms)^##\s+$([Regex]::Escape($version))\s*\r?\n(?<body>.*?)(?=^##\s|\z)"
+$releaseNotesMatch = [Regex]::Match($changelog, $releaseNotesPattern)
+if (-not $releaseNotesMatch.Success -or -not $releaseNotesMatch.Groups["body"].Value.Trim()) {
+  throw "CHANGELOG.md must contain non-empty release notes for version $version."
+}
+$releaseNotes = "# Release notes for v$version`r`n`r`n"
+$releaseNotes += $releaseNotesMatch.Groups["body"].Value.Trim() + "`r`n"
+[System.IO.File]::WriteAllText(
+  (Join-Path $artifactDirectory "RELEASE-NOTES.md"),
+  $releaseNotes,
+  (New-Object System.Text.UTF8Encoding($false))
+)
 
 # Signierte Selbstupdate-Metadaten erzeugen. current.txt wird bewusst nicht
 # in SHA256SUMS.txt aufgenommen: die Datei ist selbst signiert, und eine

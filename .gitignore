@@ -5,6 +5,7 @@
 !/docs/
 /docs/*
 !/docs/network-and-privacy.md
+!/docs/dependency-management.md
 /RIGHTS-AND-DEPENDENCIES.md
 
 # Local credentials and signing material
@@ -31,6 +32,8 @@
 *.elf
 *.hex
 *.map
+__pycache__/
+*.py[cod]
 
 # Local device data and backups
 /backups/
