@@ -35,7 +35,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
 }
 $releaseTag = "v$version"
 if (-not $SkipUpdateMetadata) {
-  $tagRevisionOutput = & git -C $projectRoot rev-parse --verify "refs/tags/$releaseTag^{commit}" 2>$null
+  $tagRevisionOutput = & git -C $projectRoot rev-parse --verify --quiet "refs/tags/$releaseTag^{commit}"
   if ($LASTEXITCODE -ne 0) {
     throw "Signed releases require the version tag '$releaseTag' to exist."
   }
