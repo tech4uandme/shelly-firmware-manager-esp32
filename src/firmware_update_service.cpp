@@ -1,6 +1,5 @@
 #include "firmware_update_service.h"
 
-#include <WiFi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -16,61 +15,32 @@ constexpr UBaseType_t TASK_PRIORITY = 1;
 
 SemaphoreHandle_t g_mutex = nullptr;
 TaskHandle_t g_task = nullptr;
-FirmwareCheckSchedule g_schedule{SELF_UPDATE_CHECK_INTERVAL_MS,
-                                  SELF_UPDATE_CHECK_INITIAL_DELAY_MS};
 SelfUpdateSnapshot g_snapshot;
-std::atomic<bool> g_licensed{false};
 std::atomic<bool> g_checkQueued{false};
 bool g_manualCheckSeen = false;
 uint32_t g_lastManualCheckMs = 0;
 
-// Guards snapshot, schedule and manual-check timing. Never held across a
-// network call or while waiting for the task.
+// Guards the snapshot and manual-check timing. Never held across a network
+// call or while waiting for the task.
 class SnapshotLock {
  public:
   SnapshotLock() { xSemaphoreTake(g_mutex, portMAX_DELAY); }
   ~SnapshotLock() { xSemaphoreGive(g_mutex); }
 };
 
-bool metadataConfigured() {
-#if defined(SELF_UPDATE_METADATA_URL)
-  return true;
-#else
-  return false;
-#endif
-}
-
-void setDisabledLocked(MetadataError error) {
-  g_snapshot.state = UpdateCheckState::Disabled;
-  g_snapshot.error = error;
-  g_snapshot.detail = metadataErrorDetail(error);
-  g_snapshot.info = firmware_update::UpdateInfo();
-  g_snapshot.available = false;
-}
-
 void selfUpdateTask(void*) {
   for (;;) {
     ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
 
-    bool licensed;
     {
       SnapshotLock lock;
       g_checkQueued.store(false);
-      licensed = g_licensed.load();
-      if (licensed) {
-        g_snapshot.state = UpdateCheckState::Checking;
-        g_snapshot.error = MetadataError::None;
-        g_snapshot.detail.clear();
-        g_snapshot.available = false;
-        g_snapshot.info = firmware_update::UpdateInfo();
-      } else {
-        // The license may have been revoked while the notification was
-        // pending. Never publish metadata (and never an external URL) then.
-        setDisabledLocked(MetadataError::None);
-        g_schedule.finish(millis());
-      }
+      g_snapshot.state = UpdateCheckState::Checking;
+      g_snapshot.error = MetadataError::None;
+      g_snapshot.detail.clear();
+      g_snapshot.available = false;
+      g_snapshot.info = firmware_update::UpdateInfo();
     }
-    if (!licensed) continue;
 
     const MetadataResult result = fetchCurrentMetadata();
     const uint32_t checkedAt = millis();
@@ -80,12 +50,9 @@ void selfUpdateTask(void*) {
     String finalVersion;
     {
       SnapshotLock lock;
-      g_schedule.finish(checkedAt);
       g_snapshot.checkedAtMs = checkedAt;
 
-      if (!g_licensed.load()) {
-        setDisabledLocked(MetadataError::None);
-      } else if (!result.ok) {
+      if (!result.ok) {
         g_snapshot.state = UpdateCheckState::Failed;
         g_snapshot.error = result.error;
         g_snapshot.detail = result.detail;
@@ -136,8 +103,6 @@ void beginSelfUpdateService() {
     Serial.println(F("[SELF-UPDATE] Snapshot mutex unavailable; check disabled"));
     return;
   }
-  g_schedule.start(millis());
-  g_licensed.store(false);
 
 #if defined(SELF_UPDATE_METADATA_URL)
   const BaseType_t started = xTaskCreate(selfUpdateTask, "selfupdate",
@@ -150,34 +115,6 @@ void beginSelfUpdateService() {
 #else
   Serial.println(F("[SELF-UPDATE] Metadata URL not configured; check disabled"));
 #endif
-}
-
-void processSelfUpdateCheck(bool licensed) {
-  if (!g_mutex) return;
-
-  const bool configured = metadataConfigured();
-  g_licensed.store(licensed && configured);
-
-  bool notify = false;
-  {
-    SnapshotLock lock;
-    if (!licensed || !configured) {
-      setDisabledLocked(MetadataError::None);
-      g_checkQueued.store(false);
-      return;
-    }
-    if (WiFi.status() != WL_CONNECTED) {
-      setDisabledLocked(MetadataError::WifiOffline);
-      return;
-    }
-    const uint32_t now = millis();
-    if (g_checkQueued.load()) return;
-    if (g_schedule.isDue(now) && g_schedule.begin(now)) {
-      g_checkQueued.store(true);
-      notify = true;
-    }
-  }
-  if (notify && g_task) xTaskNotifyGive(g_task);
 }
 
 SelfUpdateTriggerResult requestSelfUpdateCheck() {
@@ -195,12 +132,9 @@ SelfUpdateTriggerResult requestSelfUpdateCheck() {
     g_manualCheckSeen = true;
     g_lastManualCheckMs = now;
 
-    // A manual check must also work during the initial delay, so begin() is
-    // best effort here; the task always calls finish() and thereby resets the
-    // automatic interval. Do not queue a second run while one is pending.
+    // Do not queue a second run while one is pending.
     if (!g_checkQueued.load() &&
         g_snapshot.state != UpdateCheckState::Checking) {
-      g_schedule.begin(now);
       g_checkQueued.store(true);
       notify = true;
     }

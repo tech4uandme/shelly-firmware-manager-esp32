@@ -94,5 +94,3 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 The ESP32 Arduino framework is licensed separately under LGPL-2.1-or-later;
 the applicable license text is included in LICENSES/LGPL-2.1.txt. ESP-IDF
 components and precompiled framework libraries may have additional notices.
-See RIGHTS-AND-DEPENDENCIES.md; firmware release compliance must be checked
-for the exact build before distribution.

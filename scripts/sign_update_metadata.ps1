@@ -11,20 +11,20 @@ param(
 #
 # Vertrag (Step 0): genau zwei Zeilen, LF-Zeilenenden, Zeile 1 bytegenau
 # signiert mit ECDSA-P-256/SHA-256:
-#   version=<v>;url=https://spottracker.de/downloads/v<v>/firmware.bin;sha256=<64-hex>;size=<bytes>;page=https://www.spottracker.de/downloads/v<v>/
+#   version=<v>;url=https://github.com/tech4uandme/shelly-firmware-manager-esp32/releases/download/v<v>/firmware.bin;sha256=<64-hex>;size=<bytes>;page=https://github.com/tech4uandme/shelly-firmware-manager-esp32/releases/tag/v<v>
 #   <base64(DER-Signatur)>
 #
-# Der private Schluessel (license_priv.pem) bleibt gitignored und wird nie
+# Der private Schluessel (update_metadata_priv.pem) bleibt gitignored und wird nie
 # Teil des Releases. Ohne ihn scheitert dieses Skript mit Exit-Code 1.
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "signing-common.ps1")
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 if (-not $PrivateKeyPath) {
-  $PrivateKeyPath = Join-Path $projectRoot "license_priv.pem"
+  $PrivateKeyPath = Join-Path $projectRoot "update_metadata_priv.pem"
 }
 if (-not $PublicKeyPath) {
-  $PublicKeyPath = Join-Path $projectRoot "src\license_pub.pem"
+  $PublicKeyPath = Join-Path $projectRoot "src\update_metadata_pub.pem"
 }
 
 # Obergrenze aus ota_4mb.csv: App-Slot 0x1E0000 = 1966080 Byte.
@@ -38,10 +38,10 @@ try {
   }
   Write-Host "Using OpenSSL: $openSsl"
   if (-not (Test-Path -LiteralPath $PrivateKeyPath -PathType Leaf)) {
-    throw "Private signing key not found: $PrivateKeyPath. Releases require license_priv.pem in the project root (gitignored)."
+    throw "Private signing key not found: $PrivateKeyPath. Releases require update_metadata_priv.pem in the project root (gitignored)."
   }
   if (-not (Test-Path -LiteralPath $PublicKeyPath -PathType Leaf)) {
-    throw "Public verification key not found: $PublicKeyPath (expected src/license_pub.pem)."
+    throw "Public verification key not found: $PublicKeyPath (expected src/update_metadata_pub.pem)."
   }
 
   $releaseDir = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
@@ -78,7 +78,7 @@ try {
   }
 
   # Exakte Feldreihenfolge aus Step 0; keine Leerzeichen um '=' oder ';'.
-  $payload = "version=$version;url=https://spottracker.de/downloads/v$version/firmware.bin;sha256=$hash;size=$size;page=https://www.spottracker.de/downloads/v$version/"
+  $payload = "version=$version;url=https://github.com/tech4uandme/shelly-firmware-manager-esp32/releases/download/v$version/firmware.bin;sha256=$hash;size=$size;page=https://github.com/tech4uandme/shelly-firmware-manager-esp32/releases/tag/v$version"
   if ($payload -match '[^\x20-\x7E]') {
     throw "Update metadata payload contains non-ASCII characters."
   }

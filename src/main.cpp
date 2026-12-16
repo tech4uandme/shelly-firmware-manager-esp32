@@ -1,7 +1,5 @@
 #include <Arduino.h>
 #include <esp_system.h>
-#include <time.h>
-#include <esp_sntp.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <Update.h>
@@ -41,7 +39,6 @@
 #include "security_utils.h"
 #include "update_job.h"
 #include "update_job_store.h"
-#include "license_check.h"
 #include <mbedtls/sha256.h>
 
 static const char* HOSTNAME = "shelly-manager";
@@ -72,7 +69,6 @@ QueueHandle_t discoveryQueue = nullptr;
 std::atomic<bool> discoveryInProgress(false);
 std::atomic<bool> discoveryWorkerFinished(false);
 std::atomic<bool> discoveryWorkerAlive(false);
-std::atomic<bool> discoveryAborted(false);
 std::atomic<bool> discoveryPersistenceFailed(false);
 std::atomic<uint32_t> discoveryFoundCount(0);
 std::atomic<uint32_t> discoveryMergedCount(0);
@@ -91,11 +87,9 @@ bool bleInventoryStoreReady = false;
 uint32_t persistedBleObservations = 0;
 bool bleInventoryNeedsPersistence = false;
 bool bleAutoScanEnabled = false;
-bool licenseValid = false;
 // Random per-boot token. The web UI uses it to notice that the manager has
 // restarted (e.g. after an OTA install) and reloads its embedded assets.
 String bootId;
-static constexpr size_t MAX_LICENSE_UPLOAD_BYTES = 2048;
 
 // Export/Import der drei persistenten JSON-Dateien ueber /config.
 // Die Grenzen entsprechen den MAX_*_STORE_SIZE-Werten der Stores.
@@ -115,17 +109,6 @@ static constexpr size_t CONFIG_DATA_FILE_COUNT =
 static constexpr size_t MAX_IMPORT_SSID_LENGTH = 32;
 static constexpr size_t MAX_IMPORT_PASSWORD_LENGTH = 64;
 static constexpr size_t MAX_IMPORT_IP_LENGTH = 15;
-
-static String licenseUploadBody;
-static bool licenseUploadSeen = false;
-static bool licenseUploadFailed = false;
-static bool licenseUploadApplied = false;
-static bool licenseResponseSent = false;
-static String licenseUploadError = "License file could not be applied";
-
-// Sperrt alle lizenzpflichtigen Aktionen, sobald die Lizenz nicht mehr gültig
-// ist (Endpunkte, Hintergrundscan, Suche, laufende Scanrunden).
-void enforceLicenseState();
 
 static constexpr uint32_t UPDATE_START_DELAY_MS = 10000;
 static constexpr uint32_t UPDATE_VERIFY_INTERVAL_MS = 15000;
@@ -774,7 +757,25 @@ void handleSaveConfig() {
   ESP.restart();
 }
 
-bool checkGen2(sfm::Device& d) {
+void clearUnavailableFirmwareStatus(sfm::Device& device) {
+  device.stableAvailableFirmware.clear();
+  device.betaAvailableFirmware.clear();
+  device.availableFirmware.clear();
+  device.availableChannel.clear();
+  device.firmwareStatus = sfm::FirmwareStatus::Unknown;
+  device.lastError = sfm::DeviceError::None;
+  device.lastErrorMessage.clear();
+}
+
+bool isAutomaticFirmwareSourceUnavailable(sfm::DeviceError error,
+                                          int httpCode = 0) {
+  return error == sfm::DeviceError::Timeout ||
+    error == sfm::DeviceError::Connection ||
+    error == sfm::DeviceError::Rpc ||
+    (error == sfm::DeviceError::Http && httpCode >= 500 && httpCode < 600);
+}
+
+bool checkGen2(sfm::Device& d, bool automaticCheck = false) {
   String body; int code = 0;
   if (!checkHttpGet(d, "/rpc/Shelly.GetDeviceInfo", body, code)) {
     const sfm::DeviceError error = sfm::classifyHttpFailure(code);
@@ -795,11 +796,21 @@ bool checkGen2(sfm::Device& d) {
 
   body = "";
   if (!checkHttpGet(d, "/rpc/Shelly.CheckForUpdate", body, code)) {
-    setDeviceError(d, sfm::classifyHttpFailure(code), code);
+    const sfm::DeviceError error = sfm::classifyHttpFailure(code);
+    if (automaticCheck && isAutomaticFirmwareSourceUnavailable(error, code)) {
+      clearUnavailableFirmwareStatus(d);
+      return true;
+    }
+    setDeviceError(d, error, code);
     return false;
   }
   const sfm::AdapterResult update = sfm::parseGen2UpdateStatus(body.c_str());
   if (update.error != sfm::DeviceError::None) {
+    if (automaticCheck &&
+        isAutomaticFirmwareSourceUnavailable(update.error)) {
+      clearUnavailableFirmwareStatus(d);
+      return true;
+    }
     Serial.printf("[CHECK] Shelly.CheckForUpdate parse failed: error=%s detail=%s\n",
       sfm::adapterErrorMessage(update.error), update.errorDetail);
     setDeviceError(d, update.error);
@@ -826,7 +837,7 @@ bool checkGen2(sfm::Device& d) {
   return true;
 }
 
-bool checkGen1(sfm::Device& d) {
+bool checkGen1(sfm::Device& d, bool automaticCheck = false) {
   String body; int code = 0;
   if (!checkHttpGet(d, "/shelly", body, code)) {
     const sfm::DeviceError error = sfm::classifyHttpFailure(code);
@@ -844,16 +855,31 @@ bool checkGen1(sfm::Device& d) {
   applyDeviceInfo(d, info);
 
   if (!checkHttpGet(d, "/ota/check", body, code)) {
-    setDeviceError(d, sfm::classifyHttpFailure(code), code);
+    const sfm::DeviceError error = sfm::classifyHttpFailure(code);
+    if (automaticCheck && isAutomaticFirmwareSourceUnavailable(error, code)) {
+      clearUnavailableFirmwareStatus(d);
+      return true;
+    }
+    setDeviceError(d, error, code);
     return false;
   }
   body = "";
   if (!checkHttpGet(d, "/ota", body, code)) {
-    setDeviceError(d, sfm::classifyHttpFailure(code), code);
+    const sfm::DeviceError error = sfm::classifyHttpFailure(code);
+    if (automaticCheck && isAutomaticFirmwareSourceUnavailable(error, code)) {
+      clearUnavailableFirmwareStatus(d);
+      return true;
+    }
+    setDeviceError(d, error, code);
     return false;
   }
   const sfm::AdapterResult ota = sfm::parseGen1OtaStatus(body.c_str());
   if (ota.error != sfm::DeviceError::None) {
+    if (automaticCheck &&
+        isAutomaticFirmwareSourceUnavailable(ota.error)) {
+      clearUnavailableFirmwareStatus(d);
+      return true;
+    }
     setDeviceError(d, ota.error);
     return false;
   }
@@ -873,11 +899,14 @@ bool checkGen1(sfm::Device& d) {
   return true;
 }
 
-bool refreshFirmwareStatus(sfm::Device& device) {
-  if (device.generation == sfm::Generation::Gen1) return checkGen1(device);
-  if (device.generation == sfm::Generation::Gen2Plus) return checkGen2(device);
-  if (checkGen2(device)) return true;
-  return device.generation == sfm::Generation::Auto && checkGen1(device);
+bool refreshFirmwareStatus(sfm::Device& device, bool automaticCheck = false) {
+  if (device.generation == sfm::Generation::Gen1)
+    return checkGen1(device, automaticCheck);
+  if (device.generation == sfm::Generation::Gen2Plus)
+    return checkGen2(device, automaticCheck);
+  if (checkGen2(device, automaticCheck)) return true;
+  return device.generation == sfm::Generation::Auto &&
+    checkGen1(device, automaticCheck);
 }
 
 bool persistUpdateJobs() {
@@ -1219,14 +1248,6 @@ bool requireAuthentication() {
   return false;
 }
 
-bool requireValidLicense() {
-  if (licenseOk()) return true;
-  enforceLicenseState();
-  server.send(403, "application/json; charset=utf-8",
-              "{\"error\":\"License invalid; main functions are locked\"}");
-  return false;
-}
-
 bool getDeviceIndex(size_t& index) {
   const String value = server.arg("index");
   if (!sfm::parseDeviceIndex(value.c_str(), app.deviceCount(), index)) {
@@ -1277,16 +1298,6 @@ void handleStatus() {
   doc["discoveryPersistenceFailed"] = discoveryPersistenceFailed.load();
   doc["autoFirmwareCheckRunning"] = automaticFirmwareCheck.running();
   doc["autoFirmwareCheckIntervalMs"] = sfm::FIRMWARE_AUTO_CHECK_INTERVAL_MS;
-  licenseValid = licenseOk();
-  doc["licenseValid"] = licenseValid;
-  doc["licenseUntil"] = licenseUntil();
-  doc["licenseRemainingSeconds"] = licenseRemainingSeconds();
-  doc["licenseTimeSynced"] = licenseTimeSynced();
-  // Diagnose für die Zeit-Synchronisation (API/Status).
-  doc["sntpEnabled"] = esp_sntp_enabled();
-  doc["sntpSyncStatus"] = static_cast<int>(esp_sntp_get_sync_status());
-  doc["dnsIP"] = WiFi.dnsIP().toString();
-  doc["systemTime"] = static_cast<int64_t>(time(nullptr));
   const size_t storageTotalBytes = LittleFS.totalBytes();
   const size_t storageUsedBytes = LittleFS.usedBytes();
   doc["storageReady"] = storageTotalBytes > 0;
@@ -1324,7 +1335,6 @@ void handleStartDiscovery() {
     return;
   }
 
-  discoveryAborted.store(false);
   discoveryWorkerFinished.store(false);
   discoveryWorkerAlive.store(true);
   discoveryPersistenceFailed.store(false);
@@ -1340,7 +1350,6 @@ void handleStartDiscovery() {
   if (xTaskCreate(discoveryTask, "shelly-discovery", 8192, nullptr, 1, nullptr) != pdPASS) {
     discoveryInProgress.store(false);
     discoveryWorkerAlive.store(false);
-    discoveryAborted.store(true);
     sfm::Logger::error("[DISCOVERY] Unable to create search task");
     server.send(503, "application/json; charset=utf-8",
                 "{\"error\":\"unable to start discovery task\"}");
@@ -1769,9 +1778,7 @@ void handleRemoveDevice() {
     return;
   }
   const sfm::Device& device = app.deviceAt(static_cast<size_t>(index));
-  // Entfernen muss auch bei gesperrter Lizenz möglich bleiben. Ein dann noch
-  // wartender Updatejob scheitert später harmlos am fehlenden Zielgerät.
-  if (licenseOk() && hasPendingUpdateForDevice(device.stableId)) {
+  if (hasPendingUpdateForDevice(device.stableId)) {
     server.send(409, "application/json; charset=utf-8",
                 "{\"error\":\"Device has a queued or active update\"}");
     return;
@@ -2203,15 +2210,13 @@ void processAutomaticFirmwareChecks() {
     return;
   }
 
-  // Check one device per loop iteration so manual requests and background
-  // maintenance can still run between devices.
   while (automaticCheckDeviceIndex < app.deviceCount()) {
     sfm::Device& device = app.deviceAt(automaticCheckDeviceIndex++);
     if (hasPendingUpdateForDevice(device.stableId) ||
         device.firmwareStatus == sfm::FirmwareStatus::Updating) {
       continue;
     }
-    const bool ok = refreshFirmwareStatus(device);
+    const bool ok = refreshFirmwareStatus(device, true);
     device.lastCheckMs = millis();
     if (!persistDevices()) {
       sfm::Logger::error("Unable to persist automatic firmware check");
@@ -2432,16 +2437,9 @@ void handleBleRemoveDevice() {
   sfm::BleScannerSnapshot scan;
   bleScanner.snapshot(millis(), scan);
   if (scan.scan.state == sfm::BleScanState::Scanning) {
-    if (!licenseOk()) {
-      // Entfernen bleibt auch bei gesperrter Lizenz erlaubt; eine laufende
-      // Scanrunde wird dafür beendet.
-      bleAutoScanEnabled = false;
-      bleScanner.stop(millis());
-    } else {
-      server.send(409, "application/json; charset=utf-8",
-                  "{\"error\":\"Stop the BLE scan before removing a device\"}");
-      return;
-    }
+    server.send(409, "application/json; charset=utf-8",
+                "{\"error\":\"Stop the BLE scan before removing a device\"}");
+    return;
   }
   std::unique_ptr<sfm::BleInventorySnapshot> previous(
     new (std::nothrow) sfm::BleInventorySnapshot());
@@ -2516,11 +2514,6 @@ void handleRoot() {
     .metric .meter{height:.45rem;background:#dbe4e9;border-radius:1rem;margin:.35rem 0 .2rem;overflow:hidden}
     .metric .meter span{display:block;height:100%;background:#126287;border-radius:inherit}
     .metric .meter.high span{background:#b3261e}
-    .license-card{display:flex;flex-wrap:wrap;gap:.6rem 1rem;align-items:center;justify-content:space-between;margin-top:.75rem;padding:.75rem;border:1px solid #a9c2ce;border-left:.35rem solid #126287;border-radius:.5rem;background:#eef5f8}
-    .license-card.locked{border-color:#b3261e;border-left-color:#b3261e;background:#fdeceb}
-    .license-status{display:flex;flex-wrap:wrap;gap:.25rem .6rem;align-items:center;min-width:14rem}
-    .license-status strong{font-size:.9rem}
-    .license-status small{flex-basis:100%}
     .device-panel{padding:0}
     .device-panel>summary{display:flex;align-items:center;justify-content:space-between;gap:.5rem;list-style:none;padding:1rem;font-size:1.2rem;font-weight:600;cursor:pointer}
     .device-panel>summary::-webkit-details-marker{display:none}
@@ -2585,33 +2578,25 @@ void handleRoot() {
       <div id="fw-update-card" class="callout" hidden>
         <strong>New firmware <span id="fw-latest-version"></span> available</strong>
         <p>Installed: <span id="fw-current-version"></span> · <a id="fw-release-link" target="_blank" rel="noopener">Release information</a></p>
-        <button id="fw-install" type="button">Install update</button>
-        <small id="fw-install-hint" class="muted" hidden></small>
+            <button id="fw-install" type="button">Install update</button>
         <p id="fw-install-status" role="status" aria-live="polite"></p>
-      </div>
-      <div class="license-card">
-        <div id="license-status" class="license-status"><strong>License</strong><span class="empty">Loading …</span></div>
-        <form id="license-form" class="add-form">
-          <label class="sr-only" for="license-file">License file</label>
-          <input id="license-file" type="file" accept=".txt,text/plain" required>
-          <button type="submit">Upload License File</button>
-        </form>
       </div>
       <div class="toolbar">
         <button id="refresh" class="primary" type="button">Refresh</button>
-        <button id="fw-check" class="license-action" type="button">Check for Updates</button>
-        <button id="discover" class="license-action" type="button">Find Shellies</button>
-        <button id="ble-scan" class="license-action" type="button">Start BLE Scan</button>
-        <button id="ble-stop" class="license-action" type="button">Cancel Scan</button>
-        <button id="ble-auto" class="license-action" type="button">Pause BLE Background Scan</button>
+        <button id="fw-check" type="button">Check for Updates</button>
+        <button id="discover" type="button">Find Shellies</button>
+        <button id="ble-scan" type="button">Start BLE Scan</button>
+        <button id="ble-stop" type="button">Cancel Scan</button>
+        <button id="ble-auto" type="button">Pause BLE Background Scan</button>
       </div>
+      <p class="muted">Manager update checks contact GitHub only after you click “Check for Updates”. Shelly firmware checks are manual and query devices on your local network.</p>
     </section>
     <section class="panel" aria-labelledby="add-title">
       <h2 id="add-title">Add Wi-Fi Device</h2>
       <form id="add-form" class="add-form">
         <label class="sr-only" for="ip">IPv4 Address</label><input id="ip" inputmode="decimal" placeholder="192.168.1.50" required>
         <label class="sr-only" for="label">Device Name</label><input id="label" maxlength="40" placeholder="Device name (optional)">
-        <button class="primary license-action" type="submit">Add Device</button>
+        <button class="primary" type="submit">Add Device</button>
       </form>
     </section>
     <details class="panel device-panel" aria-labelledby="wifi-title" open>
@@ -2623,11 +2608,11 @@ void handleRoot() {
           <label>Firmware<select id="filter-update"><option value="all">All</option><option value="available">Update Available</option><option value="none">No Update Available</option></select></label>
         </div>
         <div class="toolbar">
-          <button id="check-all" class="license-action" type="button">Check All Wi-Fi Devices</button>
+          <button id="check-all" type="button">Check All Wi-Fi Devices</button>
           <label for="bulk-channel">Update Channel</label>
-          <select id="bulk-channel" class="license-action"><option value="stable">Stable</option><option value="beta">Beta</option></select>
-          <button id="bulk-select" class="license-action" type="button">Select All Available</button>
-          <button id="bulk-update" class="primary license-action" type="button">Update Selected</button>
+          <select id="bulk-channel"><option value="stable">Stable</option><option value="beta">Beta</option></select>
+          <button id="bulk-select" type="button">Select All Available</button>
+          <button id="bulk-update" class="primary" type="button">Update Selected</button>
           <span id="bulk-count" class="muted" role="status" aria-live="polite"></span>
         </div>
         <div id="wifi-list" class="table-wrap device-list"><div class="empty">Loading device list …</div></div>
@@ -2638,7 +2623,7 @@ void handleRoot() {
       <div class="device-panel-content">
         <div class="toolbar">
           <label for="ble-filter">Device Filter</label>
-          <select id="ble-filter" class="license-action">
+          <select id="ble-filter">
             <option value="bthome">BTHome Only (Default)</option>
             <option value="all">All BLE Devices</option>
           </select>
@@ -2648,7 +2633,7 @@ void handleRoot() {
     </details>
     <section class="panel" aria-labelledby="history-title">
       <h2 id="history-title">Update History</h2>
-      <div class="toolbar"><button id="reset-history" class="danger license-action" type="button">Reset Update History</button></div>
+      <div class="toolbar"><button id="reset-history" class="danger" type="button">Reset Update History</button></div>
       <div id="jobs"><div class="empty">Loading …</div></div>
     </section>
     <section class="panel" aria-labelledby="backup-title">
@@ -2741,32 +2726,6 @@ void handleRoot() {
       pageBootId=bootId;pageBootVersion=version;pageBootUptime=uptime;
       return false;
     }
-    function licenseLocked(){return systemData.licenseValid!==true}
-    function applyLicenseLocks(){
-      const locked=licenseLocked();
-      document.querySelectorAll('.license-action').forEach(element=>{
-        if(locked){
-          if(!element.classList.contains('license-locked')){
-            element.classList.add('license-locked');
-            element.dataset.disabledBeforeLicense=element.disabled?'1':'0';
-            if(element.hasAttribute('title'))element.dataset.titleBeforeLicense=element.title;
-          }
-          element.disabled=true;
-          element.title='License invalid – main functions are locked. Only removal is allowed.';
-        }else if(element.classList.contains('license-locked')){
-          element.classList.remove('license-locked');
-          element.disabled=element.dataset.disabledBeforeLicense==='1';
-          if(element.dataset.titleBeforeLicense!==undefined){
-            element.title=element.dataset.titleBeforeLicense;
-            delete element.dataset.titleBeforeLicense;
-          }else{
-            element.removeAttribute('title');
-          }
-          delete element.dataset.disabledBeforeLicense;
-        }
-      });
-      document.querySelector('.license-card').classList.toggle('locked',locked);
-    }
     async function withButtonFeedback(button,message,action,busyLabel){
       if(button.disabled)return;
       const wasDisabled=button.disabled;
@@ -2783,7 +2742,7 @@ void handleRoot() {
         button.textContent=originalLabel;
         button.classList.remove('is-busy');
         button.removeAttribute('aria-busy');
-        button.disabled=wasDisabled||button.classList.contains('license-locked');
+        button.disabled=wasDisabled;
       }
     }
     function makeCell(row,value,label){
@@ -2826,21 +2785,6 @@ void handleRoot() {
       const totalKb=Math.max(0,Number(total)||0)/1024;
       return usedKb.toFixed(1)+' / '+Math.round(totalKb)+' kB';
     }
-    function formatLicenseDuration(seconds){
-      const value=Number(seconds);
-      if(!Number.isFinite(value)||value<0)return '—';
-      if(value===0)return 'expired';
-      if(value<3600)return Math.ceil(value/60)+' min left';
-      if(value<86400)return Math.floor(value/3600)+' h left';
-      return Math.ceil(value/86400)+' days left';
-    }
-    function formatLicenseUntil(until){
-      const value=Number(until);
-      if(!value)return '—';
-      return new Date(value*1000).toLocaleString('en-US',{
-        year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'
-      });
-    }
     function stateText(value){
       const names={current:'Up to date',unknown:'Unknown',error:'Error',offline:'Offline',
         update_available:'Update available',checking:'Check running',updating:'Update running'};
@@ -2858,7 +2802,7 @@ void handleRoot() {
     }
     function firmwareUpdateErrorText(status){
       if(status===409)return 'Another operation is running. Please try again later.';
-      if(status===403)return 'Update not allowed: license invalid.';
+      if(status===403)return 'Update request was rejected by the server.';
       if(status===429)return 'Too many requests. Please wait a moment.';
       if(status===500)return 'Internal error while starting the update.';
       return 'Update could not be started.';
@@ -3003,12 +2947,10 @@ void handleRoot() {
         const buttonGroup=document.createElement('div');buttonGroup.className='button-group';
         const checkButton=makeIconButton('↻','Check firmware',()=>checkDevice(index),
           {message:'Checking firmware status …'});
-        checkButton.classList.add('license-action');
         checkButton.disabled=bulkCheckRunning||bulkUpdateRunning||device.state==='updating';
         buttonGroup.appendChild(checkButton);
         const backupButton=makeIconButton('▣','Create backup',()=>createBackup(device),
           {message:'Checking backup capability …'});
-        backupButton.classList.add('license-action');
         const backupCapability=device.backupCapability||{};
         const backupBlocked=backupCapability.status!=='supported';
         backupButton.disabled=device.state==='updating'||!backupStoreReady||backupBlocked;
@@ -3036,13 +2978,11 @@ void handleRoot() {
           if(device.availableStable&&device.availableStable!==device.firmware){
             const stableButton=makeIconButton('⇧','Update stable firmware',()=>queueUpdate(index,'stable',device.availableStable,device),
               {message:'Preparing stable update …'});
-            stableButton.classList.add('license-action');
             buttonGroup.appendChild(stableButton);
           }
           if(device.availableBeta&&device.availableBeta!==device.firmware){
             const betaButton=makeIconButton('⇧','Update beta firmware',()=>queueUpdate(index,'beta',device.availableBeta,device),
               {message:'Preparing beta update …'});
-            betaButton.classList.add('license-action');
             buttonGroup.appendChild(betaButton);
           }
         }
@@ -3187,7 +3127,6 @@ void handleRoot() {
         if(job.state==='queued'){
           const cancelButton=makeButton('Cancel',()=>cancelUpdate(job.id),
             {message:'Cancelling update job …'});
-          cancelButton.classList.add('license-action');
           item.appendChild(cancelButton);
         }
         jobsPanel.appendChild(item);
@@ -3237,16 +3176,13 @@ void handleRoot() {
         item.appendChild(summary);
         if(job.state==='creating'){
           const exportButton=makeButton('Export ZIP',()=>downloadBackup(job.id));
-          exportButton.classList.add('license-action');
           item.appendChild(exportButton);
           const cancelButton=makeButton('Cancel',()=>cancelBackup(job.id));
-          cancelButton.classList.add('license-action');
           item.appendChild(cancelButton);
         }
         if(!['creating','restarting','reconnecting','downloading','validating','ready_for_export','exporting'].includes(job.state)){
           const deleteButton=makeButton('Delete history entry',()=>deleteBackup(job),
             {message:'Deleting backup history entry …'});
-          deleteButton.classList.add('license-action');
           item.appendChild(deleteButton);
         }
         backupJobsPanel.appendChild(item);
@@ -3307,33 +3243,6 @@ void handleRoot() {
         storage.append(document.createTextNode('Unavailable'));
       }
       systemPanel.appendChild(storage);
-      const licenseStatus=document.getElementById('license-status');
-      licenseStatus.replaceChildren();
-      const licenseLabel=document.createElement('strong');
-      licenseLabel.textContent='License';
-      licenseStatus.appendChild(licenseLabel);
-      const licenseState=document.createElement('span');
-      licenseState.className='pill '+(systemData.licenseValid?'online':'error');
-      licenseState.textContent=systemData.licenseValid?'Valid':'Invalid';
-      licenseStatus.appendChild(licenseState);
-      const licenseDetail=document.createElement('small');
-      licenseDetail.className='muted';
-      const licenseUntilValue=Number(systemData.licenseUntil)||0;
-      const licenseRemaining=Number(systemData.licenseRemainingSeconds);
-      if(!licenseUntilValue){
-        licenseDetail.textContent='No valid license file present';
-      }else if(licenseRemaining===-2){
-        licenseDetail.textContent='Validity unknown · System time not synchronized'+
-          ' (SNTP '+systemData.sntpSyncStatus+' · DNS '+(systemData.dnsIP||'—')+')';
-      }else{
-        licenseDetail.textContent=formatLicenseDuration(licenseRemaining)+' · until '+
-          formatLicenseUntil(licenseUntilValue);
-      }
-      if(licenseLocked()){
-        licenseDetail.textContent=(licenseDetail.textContent?licenseDetail.textContent+' · ':'')+
-          'Main functions locked (only removal is allowed)';
-      }
-      licenseStatus.appendChild(licenseDetail);
       const wifi=document.createElement('div');
       wifi.className='metric';
       const wifiTitle=document.createElement('strong');
@@ -3368,22 +3277,17 @@ void handleRoot() {
         document.getElementById('fw-current-version').textContent=
           systemData.firmwareVersion||'Unknown';
         const releaseLink=document.getElementById('fw-release-link');
-        releaseLink.href='https://www.spottracker.de/en/downloads/';
+        releaseLink.href='https://github.com/tech4uandme/shelly-firmware-manager-esp32/releases';
         releaseLink.hidden=false;
         const installState=systemData.firmwareUpdateInstallState||'idle';
         const installBusy=fwInstallBusyStates.includes(installState);
         const installPending=fwInstallPendingUntil>Date.now()&&installState==='idle';
         const installUiBusy=installBusy||installPending;
         const installBtn=document.getElementById('fw-install');
-        installBtn.disabled=!systemData.licenseValid||installUiBusy||fwInstallRequestPending;
+        installBtn.disabled=installUiBusy||fwInstallRequestPending;
         installBtn.classList.toggle('is-busy',installUiBusy);
         if(installUiBusy)installBtn.setAttribute('aria-busy','true');
         else installBtn.removeAttribute('aria-busy');
-        const installHint=document.getElementById('fw-install-hint');
-        installHint.hidden=systemData.licenseValid===true;
-        if(!installHint.hidden){
-          installHint.textContent='License invalid – update cannot be installed.';
-        }
         if(installState!=='idle')fwInstallPendingUntil=0;
         document.getElementById('fw-install-status').textContent=
           firmwareInstallStatusText(installState);
@@ -3413,12 +3317,10 @@ void handleRoot() {
           }finally{
             fwInstallRequestPending=false;
             installBtn.disabled=!(systemData.firmwareUpdateAvailable===true)||
-              !systemData.licenseValid||
               fwInstallBusyStates.includes(systemData.firmwareUpdateInstallState||'idle');
           }
         };
       }
-      applyLicenseLocks();
     }
     async function refresh(){
       if(reloadPending)return true;
@@ -3473,9 +3375,7 @@ void handleRoot() {
         systemData.discoveryRunning||firmwareCheckRunning||bulkCheckRunning||bulkUpdateRunning||
         firmwareInstallActive||firmwareSelfCheckActive;
       const fwCheckButton=document.getElementById('fw-check');
-      fwCheckButton.disabled=
-        fwCheckButton.classList.contains('license-locked')||
-        firmwareInstallActive||firmwareSelfCheckActive;
+      fwCheckButton.disabled=firmwareInstallActive||firmwareSelfCheckActive;
       fwCheckButton.classList.toggle('is-busy',firmwareSelfCheckActive);
       if(firmwareSelfCheckActive)fwCheckButton.setAttribute('aria-busy','true');
       else fwCheckButton.removeAttribute('aria-busy');
@@ -3523,7 +3423,6 @@ void handleRoot() {
         bulkCheckRunning=false;
         scheduleRefresh();
         renderWifi();
-        applyLicenseLocks();
       }
     }
     async function queueUpdate(index,channel,version,device){
@@ -3772,30 +3671,6 @@ void handleRoot() {
         }catch(error){setNotice('Device could not be added: '+error.message,true)}
       },'Adding …');
     });
-    document.getElementById('license-form').addEventListener('submit',async event=>{
-      event.preventDefault();
-      const form=event.currentTarget;
-      const input=document.getElementById('license-file');
-      const file=input.files&&input.files[0];
-      if(!file){setNotice('Please select a license file.',true);return}
-      const button=form.querySelector('button[type="submit"]');
-      await withButtonFeedback(button,'Checking license file …',async()=>{
-        try{
-          const body=new FormData();
-          body.append('license',file,file.name);
-          const result=await api('/api/license',{method:'POST',body});
-          systemData.licenseValid=result.licenseValid;
-          systemData.licenseUntil=result.licenseUntil;
-          systemData.licenseRemainingSeconds=result.licenseRemainingSeconds;
-          systemData.licenseTimeSynced=result.licenseTimeSynced;
-          renderSystem();
-          input.value='';
-          setNotice('License file applied.',false);
-          await refresh();
-        }catch(error){setNotice('License file could not be applied: '+error.message,true)}
-      },'Applying …');
-    });
-    applyLicenseLocks();
     refresh();
   </script>
 </body>
@@ -3881,7 +3756,6 @@ bool alreadyScanned(const IPAddress* addresses, size_t count, const IPAddress& c
 }
 
 void scanMdnsService(const char* service, IPAddress* scanned, size_t& scannedCount) {
-  if (discoveryAborted.load()) return;
   if (scannedCount >= MAX_DISCOVERY_CANDIDATES) {
     Serial.printf("[DISCOVERY] Skipping mDNS service _%s._tcp: candidate limit reached (%u)\n",
       service, static_cast<unsigned>(MAX_DISCOVERY_CANDIDATES));
@@ -3895,7 +3769,6 @@ void scanMdnsService(const char* service, IPAddress* scanned, size_t& scannedCou
   int resultIndex = 0;
   for (; resultIndex < resultCount && scannedCount < MAX_DISCOVERY_CANDIDATES;
        ++resultIndex) {
-    if (discoveryAborted.load()) return;
     const IPAddress ip = MDNS.address(resultIndex);
     if (ip == IPAddress(0, 0, 0, 0)) {
       Serial.printf("[DISCOVERY] Ignoring mDNS result: service=_%s._tcp index=%d empty address\n",
@@ -3918,8 +3791,6 @@ void scanMdnsService(const char* service, IPAddress* scanned, size_t& scannedCou
       service, ip.toString().c_str());
     sfm::Device candidate;
     if (!verifyDiscoveryCandidate(ip, candidate)) continue;
-    if (discoveryAborted.load()) return;
-
     sfm::Device* result = new (std::nothrow) sfm::Device(candidate);
     if (!result) {
       discoveryRejectedCount.fetch_add(1);
@@ -3998,44 +3869,6 @@ void processDiscoveryResults() {
       discoveryFoundCount.load(), discoveryMergedCount.load(),
       discoveryRejectedCount.load(), persistenceStatus);
   }
-}
-
-// Verwirft eine laufende oder bereits abgeschlossene Suche, damit nach
-// Lizenzverlust keine Geräte mehr aus alten Ergebnissen übernommen werden.
-void discardDiscoveryResults() {
-  discoveryAborted.store(true);
-  if (!discoveryQueue) return;
-  sfm::Device* discovered = nullptr;
-  while (xQueueReceive(discoveryQueue, &discovered, 0) == pdTRUE) {
-    delete discovered;
-    discovered = nullptr;
-  }
-  discoveryDirty = false;
-  discoveryWorkerFinished.store(true);
-  discoveryInProgress.store(false);
-}
-
-// Zentrale Lizenzsperre für Hintergrundaktionen. Wird sowohl aus der
-// Hauptschleife als auch von abgewiesenen Endpunkten aufgerufen.
-void enforceLicenseState() {
-  static bool suspended = false;
-  const bool licensed = licenseOk();
-  licenseValid = licensed;
-  if (licensed) {
-    suspended = false;
-    return;
-  }
-  if (suspended) return;
-  suspended = true;
-  bleAutoScanEnabled = false;
-  sfm::BleScannerSnapshot snapshot;
-  bleScanner.snapshot(millis(), snapshot);
-  if (snapshot.initialized &&
-      snapshot.scan.state == sfm::BleScanState::Scanning) {
-    bleScanner.stop(millis());
-  }
-  discardDiscoveryResults();
-  sfm::Logger::warning("License invalid; device actions and background scans suspended");
 }
 
 void persistBleInventoryIfChanged() {
@@ -4342,107 +4175,6 @@ void handleOtaUploadChunk() {
     otaUploadFailed = true;
     otaUploadError = "Firmware upload was interrupted";
     otaUploadInProgress.store(false);
-  }
-}
-
-void resetLicenseUpload() {
-  licenseUploadBody = "";
-  licenseUploadSeen = false;
-  licenseUploadFailed = false;
-  licenseUploadApplied = false;
-  licenseResponseSent = false;
-  licenseUploadError = "License file could not be applied";
-}
-
-bool authorizeLicenseUpload() {
-  if (!requireAuthentication() || !requireSameOrigin()) {
-    licenseResponseSent = true;
-    return false;
-  }
-  return true;
-}
-
-void handleLicenseUpload() {
-  if (licenseResponseSent) {
-    resetLicenseUpload();
-    return;
-  }
-  if (!authorizeLicenseUpload()) {
-    resetLicenseUpload();
-    return;
-  }
-  if (!licenseUploadSeen) {
-    JsonDocument doc;
-    doc["error"] = "No license file uploaded";
-    sendJson(400, doc);
-    resetLicenseUpload();
-    return;
-  }
-  if (licenseUploadFailed || !licenseUploadApplied) {
-    JsonDocument doc;
-    doc["error"] = licenseUploadError;
-    sendJson(400, doc);
-    resetLicenseUpload();
-    return;
-  }
-  JsonDocument doc;
-  doc["ok"] = true;
-  doc["message"] = "License file applied.";
-  doc["licenseValid"] = licenseOk();
-  doc["licenseUntil"] = licenseUntil();
-  doc["licenseRemainingSeconds"] = licenseRemainingSeconds();
-  doc["licenseTimeSynced"] = licenseTimeSynced();
-  sendJson(200, doc);
-  resetLicenseUpload();
-}
-
-void handleLicenseUploadChunk() {
-  HTTPUpload& upload = server.upload();
-  if (upload.status == UPLOAD_FILE_START) {
-    if (licenseUploadSeen) {
-      licenseUploadFailed = true;
-      licenseUploadError = "Only one license file may be uploaded";
-      return;
-    }
-    licenseUploadSeen = true;
-    licenseUploadBody = "";
-    licenseUploadFailed = false;
-    licenseUploadApplied = false;
-    licenseResponseSent = false;
-    licenseUploadError = "License file could not be applied";
-    if (!authorizeLicenseUpload()) return;
-    if (upload.name != "license") {
-      licenseUploadFailed = true;
-      licenseUploadError = "Unexpected upload field";
-    }
-    return;
-  }
-  if (licenseResponseSent || licenseUploadFailed || !licenseUploadSeen) return;
-  if (upload.status == UPLOAD_FILE_WRITE) {
-    if (upload.currentSize > MAX_LICENSE_UPLOAD_BYTES - licenseUploadBody.length()) {
-      licenseUploadBody = "";
-      licenseUploadFailed = true;
-      licenseUploadError = "License file is too large (max. 2 KiB)";
-      return;
-    }
-    licenseUploadBody.concat(reinterpret_cast<const char*>(upload.buf), upload.currentSize);
-  } else if (upload.status == UPLOAD_FILE_END) {
-    if (!licenseUploadBody.length()) {
-      licenseUploadFailed = true;
-      licenseUploadError = "License file is empty";
-      return;
-    }
-    if (!licenseApplyToken(licenseUploadBody)) {
-      licenseUploadFailed = true;
-      licenseUploadError = "License file is invalid or the signature does not match";
-      return;
-    }
-    licenseUploadApplied = true;
-    licenseUploadBody = "";
-  } else if (upload.status == UPLOAD_FILE_ABORTED) {
-    licenseUploadBody = "";
-    licenseUploadFailed = true;
-    licenseUploadError = "Upload was interrupted";
   }
 }
 
@@ -4793,8 +4525,7 @@ void setupRoutes() {
   server.on("/update", HTTP_POST, handleOtaUpload, handleOtaUploadChunk);
   server.on("/api/status", HTTP_GET, [](){ if (requireAuthentication()) handleStatus(); });
   server.on("/api/firmware/check", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() ||
-        !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     if (server.args() != 0 || server.hasArg("plain")) {
       server.send(400, "application/json; charset=utf-8",
@@ -4810,8 +4541,7 @@ void setupRoutes() {
     server.send(202, "application/json; charset=utf-8", "{\"started\":true}");
   });
   server.on("/api/firmware/update", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() ||
-        !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (server.args() != 0 || server.hasArg("plain")) {
       server.send(400, "application/json; charset=utf-8",
                   "{\"error\":\"Unexpected parameters\"}");
@@ -4837,7 +4567,6 @@ void setupRoutes() {
     }
     server.send(202, "application/json; charset=utf-8", "{\"started\":true}");
   });
-  server.on("/api/license", HTTP_POST, handleLicenseUpload, handleLicenseUploadChunk);
   server.on("/api/devices", HTTP_GET, [](){ if (requireAuthentication()) handleDevices(); });
   server.on("/api/backups/capability", HTTP_GET, [](){
     if (requireAuthentication()) handleBackupCapability();
@@ -4846,21 +4575,21 @@ void setupRoutes() {
     if (requireAuthentication()) handleBackupJobs();
   });
   server.on("/api/backups", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleCreateBackup();
   });
   server.on("/api/backups/download", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBackupDownload();
+    if (requireAuthentication() && requireSameOrigin()) handleBackupDownload();
   });
   server.on("/api/backups/cancel", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleCancelBackup();
+    if (requireAuthentication() && requireSameOrigin()) handleCancelBackup();
   });
   server.on("/api/backups/delete", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleDeleteBackup();
+    if (requireAuthentication() && requireSameOrigin()) handleDeleteBackup();
   });
   server.on("/api/devices", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleAddDevice();
   });
@@ -4868,12 +4597,12 @@ void setupRoutes() {
     if (requireAuthentication() && requireSameOrigin()) handleRemoveDevice();
   });
   server.on("/api/discovery", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleStartDiscovery();
   });
   server.on("/api/check", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleCheckDevice();
   });
@@ -4881,38 +4610,38 @@ void setupRoutes() {
     if (requireAuthentication()) handleUpdateJobs();
   });
   server.on("/api/update/history/reset", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleResetUpdateHistory();
+    if (requireAuthentication() && requireSameOrigin()) handleResetUpdateHistory();
   });
   server.on("/api/update", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleQueueUpdate();
   });
   server.on("/api/update/bulk", HTTP_POST, [](){
-    if (!requireAuthentication() || !requireSameOrigin() || !requireValidLicense()) return;
+    if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
     handleBulkQueueUpdate();
   });
   server.on("/api/update/cancel", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleCancelUpdate();
+    if (requireAuthentication() && requireSameOrigin()) handleCancelUpdate();
   });
   server.on("/api/ble/scan", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBleScan();
+    if (requireAuthentication() && requireSameOrigin()) handleBleScan();
   });
   server.on("/api/ble/scan/stop", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBleStop();
+    if (requireAuthentication() && requireSameOrigin()) handleBleStop();
   });
   server.on("/api/ble/auto/start", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBleAutoScan(true);
+    if (requireAuthentication() && requireSameOrigin()) handleBleAutoScan(true);
   });
   server.on("/api/ble/auto/stop", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBleAutoScan(false);
+    if (requireAuthentication() && requireSameOrigin()) handleBleAutoScan(false);
   });
   server.on("/api/ble/status", HTTP_GET, [](){
     if (requireAuthentication()) handleBleStatus();
   });
   server.on("/api/ble/filter", HTTP_POST, [](){
-    if (requireAuthentication() && requireSameOrigin() && requireValidLicense()) handleBleFilter();
+    if (requireAuthentication() && requireSameOrigin()) handleBleFilter();
   });
   server.on("/api/ble/remove", HTTP_POST, [](){
     if (requireAuthentication() && requireSameOrigin()) handleBleRemoveDevice();
@@ -5052,7 +4781,6 @@ void setup() {
   discoveryQueue = xQueueCreate(MAX_DISCOVERY_CANDIDATES, sizeof(sfm::Device*));
   if (!discoveryQueue) sfm::Logger::error("Unable to create discovery result queue");
   setupRoutes();
-  licenseBegin();
   sfm::beginSelfUpdateService();
   sfm::setFirmwareUpdateBusyChecker([]() { return managerActionsBusy(); });
   sfm::beginFirmwareUpdateInstaller();
@@ -5062,15 +4790,9 @@ void setup() {
 }
 
 void loop() {
-  enforceLicenseState();
-  sfm::processSelfUpdateCheck(licenseValid);
   sfm::processFirmwareUpdateInstaller();
   server.handleClient();
   maintainWifiConnection();
-  if (!licenseValid) {
-    delay(1000);
-    return;
-  }
   maintainBleBackgroundScan();
   processDiscoveryResults();
   persistBleInventoryIfChanged();

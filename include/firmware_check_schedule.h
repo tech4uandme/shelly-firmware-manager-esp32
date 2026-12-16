@@ -9,9 +9,6 @@ static constexpr uint32_t FIRMWARE_AUTO_CHECK_INTERVAL_MS =
 static constexpr uint32_t FIRMWARE_AUTO_CHECK_INITIAL_DELAY_MS =
   60UL * 1000UL;
 
-// Schedules one automatic firmware-check run per interval, independently of
-// manually triggered checks. The clock is the ESP32 uptime in milliseconds,
-// so the interval restarts after a reboot.
 class FirmwareCheckSchedule {
  public:
   explicit FirmwareCheckSchedule(

@@ -282,8 +282,8 @@ bool WifiConnection::connect(uint32_t timeoutMs) {
         !gateway.fromString(Config::gateway()) ||
         !subnetMask.fromString(Config::subnetMask()) ||
         // Ohne explizites DNS wird bei statischer IP der DNS-Eintrag auf
-        // 0.0.0.0 gesetzt. Dann können NTP und HTTPS keine Hostnamen auflösen.
-        // Das Gateway ist im Normalfall auch der DNS-Server des Netzwerks.
+        // 0.0.0.0 gesetzt. Dann kann HTTPS keine Hostnamen auflösen. Das
+        // Gateway ist im Normalfall auch der DNS-Server des Netzwerks.
         !WiFi.config(address, gateway, subnetMask, gateway)) {
       Logger::error("Unable to configure static WiFi address");
       return false;

@@ -2,10 +2,10 @@
 /.vscode/
 /AGENTS.md
 /docs/
+/RIGHTS-AND-DEPENDENCIES.md
 
 # Local credentials and signing material
 /include/secrets*.h
-**/license_priv*.pem
 **/*_priv*.pem
 **/*_private*.pem
 *.key

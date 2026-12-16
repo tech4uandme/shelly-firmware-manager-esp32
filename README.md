@@ -2,12 +2,23 @@
 
 **🇩🇪 Deutsch** · [🇬🇧 English below](#-english)
 
-Lokaler Firmware-Manager für **Shelly Gen1–Gen4**, der direkt auf einem **ESP32-C6** läuft. Kein Server, kein Raspberry Pi, keine Cloud, keine Kosten.
+Lokaler Firmware-Manager für **Shelly Gen1–Gen4**, der direkt auf einem **ESP32-C6** läuft.
+
+> **Hinweis zum Projektstatus:** Der Quellstand in diesem Repository steht
+> unter Apache-2.0. Das bedeutet jedoch nicht, dass die Umstellung zu einem
+> vollständig unabhängigen Community-Projekt bereits abgeschlossen ist.
+> Lizenzprüfungen und lizenzbedingte Funktionssperren wurden aus der Firmware
+> entfernt. Die Firmware kontaktiert keine Projektserver automatisch und
+> sendet keine Telemetrie. Manager-Selbstupdatechecks starten nur nach einer
+> Nutzeraktion; Shelly-Firmwarechecks laufen täglich sowie auf Anfrage und
+> sprechen die Shellys im lokalen Netz an. Manager-Updates kommen aus
+> signierten GitHub-Releases. Details zu Auslösern, Zielen und Daten stehen in
+> der [Netzwerk- und Datenflussübersicht](docs/network-and-privacy.md).
+> Eine neue Community-Firmware wird erst nach Prüfung und Umsetzung
+> der noch offenen Schritte angekündigt.
 
 🌐 Website: [spottracker.de](https://www.spottracker.de) · 📥 [Downloads](https://spottracker.de/downloads) · 💡 [Feature-Wunsch einreichen](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3)
 
-<!-- Screenshot einfügen, z. B.: -->
-<!-- ![Dashboard](docs/dashboard-overview.png) -->
 
 ## Das Problem
 
@@ -34,28 +45,27 @@ Der Shelly Firmware Manager läuft als Firmware auf einem kleinen ESP32-C6-Board
 | Hardware | ESP32-C6 mit 4 MB Flash (entwickelt und getestet). Andere kompatible ESP32-Boards funktionieren vermutlich ebenfalls. |
 | Netzwerk | Lokales WLAN, Browser-Gerät im selben Netzwerk |
 | Shelly | Gen1 bis Gen4 |
-| Internet | Nur für Prüfung und Download neuer Shelly-Firmware erforderlich. Verwaltung und Geräteerkennung laufen lokal. |
+| Internet | Für Manager-Selbstupdates nach Nutzeraktion und gegebenenfalls für Shelly-Firmwarequellen erforderlich. Weboberfläche, lokale Geräteverwaltung, Discovery und gespeicherte Inventare funktionieren im LAN. |
 
-## Aus dem Quellcode bauen und testen
+## Aus dem Quellcode bauen
 
-Voraussetzung sind Python 3 und für native Tests ein GCC-kompatibler
-C++-Compiler im `PATH` (unter Windows z. B. MinGW-w64 aus MSYS2).
+Voraussetzung ist Python 3 im `PATH`.
 Installiere PlatformIO Core 6.2.0 und führe die Befehle im
 Repository-Stammverzeichnis aus:
 
 ```powershell
 python -m pip install platformio==6.2.0
 python -m platformio run -e esp32dev
-python -m platformio test -e native
 ```
 
 Für einen Upload muss der lokale Port ausdrücklich angegeben werden, zum
 Beispiel `python -m platformio run -e esp32dev -t upload --upload-port COMx`
 (ersetze `COMx` durch den Port deines Boards). Der Build benötigt
 keine WLAN-Zugangsdaten oder privaten Signaturschlüssel. Das Release-Skript
-braucht `license_priv.pem` nur für signierte Update-Metadaten; dieser Schlüssel
-darf nicht ins Repository. `-SkipUpdateMetadata` ist ausschließlich für lokale
-Probeläufe vorgesehen und erzeugt kein veröffentlichbares Release.
+braucht `update_metadata_priv.pem` nur für signierte Manager-Update-Metadaten;
+dieser Schlüssel darf nicht ins Repository. `-SkipUpdateMetadata` ist
+ausschließlich für lokale Probeläufe vorgesehen und erzeugt kein
+veröffentlichbares Release.
 
 ## Installation
 
@@ -64,6 +74,14 @@ Probeläufe vorgesehen und erzeugt kein veröffentlichbares Release.
 3. Der im Release-Archiv enthaltenen Schritt-für-Schritt-Anleitung **`INSTALLATION.md`** folgen (Firmware auf den ESP32-C6 flashen).
 4. ESP32 per USB mit Strom versorgen und mit dem WLAN verbinden.
 5. Weboberfläche im Browser öffnen, Shellys erkennen lassen, Firmwarestände prüfen.
+
+Manager-Updatechecks verbinden sich erst nach Klick auf **Check for Updates**
+mit GitHub. Shelly-Firmwarechecks laufen automatisch täglich und können
+zusätzlich manuell gestartet werden; dabei spricht der Manager die
+Shelly-Geräte im lokalen Netz an. Ist eine Shelly-Firmwarequelle nicht
+erreichbar, wird bei einem automatischen Check kein Fehler angezeigt und der
+Update-Status bleibt unbekannt. Ein Shelly kann für den eigenen
+Firmwareabruf selbst eine Herstellerquelle benötigen.
 
 Bei einem noch nicht konfigurierten Gerät verwendet der Setup-Access-Point
 `FirmwareManager` das fest eingebaute, öffentliche Standardpasswort
@@ -88,8 +106,7 @@ Es fehlt ein Feature? Trag es im [Feature-Board](https://uservoice.spottracker.d
 
 Der Quellstand in diesem Repository wird unter der Apache-Lizenz 2.0
 lizenziert; siehe [LICENSE](LICENSE). Drittanbieter-Komponenten behalten ihre
-jeweiligen Lizenzen und Hinweise; siehe [NOTICE](NOTICE) und
-[Rechte- und Abhängigkeitsübersicht](RIGHTS-AND-DEPENDENCIES.md).
+jeweiligen Lizenzen und Hinweise; siehe [NOTICE](NOTICE).
 
 Diese Lizenzänderung gilt nicht rückwirkend für bereits verteilte
 Firmware-Binärdateien. Für ältere Downloads gelten die Bedingungen, die dem
@@ -107,7 +124,20 @@ Shelly ist eine Marke des jeweiligen Rechteinhabers. Dieses Projekt ist ein unab
 
 # 🇬🇧 English
 
-Local firmware manager for **Shelly Gen1–Gen4** devices that runs directly on an **ESP32-C6**. No server, no Raspberry Pi, no cloud, no cost.
+Local firmware manager for **Shelly Gen1–Gen4** devices that runs directly on an **ESP32-C6**.
+
+> **Project status:** The source in this repository is licensed under
+> Apache-2.0. This does not mean the transition to a fully independent
+> community project is complete. Firmware license checks and license-based
+> feature restrictions have been removed. The firmware does not automatically
+> contact project-operated servers and sends no telemetry. Manager self-update
+> checks run only after a user action; Shelly firmware checks run daily and
+> on demand, contacting Shellys on the local network. Manager updates use
+> signed GitHub releases. See the
+> [network and data-flow overview](docs/network-and-privacy.md) for triggers,
+> destinations, and data.
+> A new community firmware release will only be announced after the remaining
+> work has been reviewed and completed.
 
 🌐 Website: [spottracker.de/en](https://spottracker.de/en/) · 📥 [Downloads](https://spottracker.de/en/downloads) · 💡 [Request a feature](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3)
 
@@ -136,27 +166,25 @@ The Shelly Firmware Manager runs as firmware on a small ESP32-C6 board. It disco
 | Hardware | ESP32-C6 with 4 MB flash (developed and tested). Other compatible ESP32 boards will likely work too. |
 | Network | Local Wi-Fi, browser device on the same network |
 | Shelly | Gen1 to Gen4 |
-| Internet | Only needed to check for and download new Shelly firmware. Device management and discovery run locally. |
+| Internet | Needed for manager self-updates after user action and possibly for Shelly firmware sources. The web UI, local device management, discovery, and stored inventories work on the LAN. |
 
-## Build and test from source
+## Build from source
 
-Python 3 and a GCC-compatible C++ compiler on `PATH` are required for native
-tests (on Windows, for example, MinGW-w64 from MSYS2). Install PlatformIO
-Core 6.2.0 and run these commands from the repository root:
+Python 3 on `PATH` is required.
+Install PlatformIO Core 6.2.0 and run these commands from the repository root:
 
 ```powershell
 python -m pip install platformio==6.2.0
 python -m platformio run -e esp32dev
-python -m platformio test -e native
 ```
 
 To upload, specify the local port explicitly, for example
 `python -m platformio run -e esp32dev -t upload --upload-port COMx` (replace
 `COMx` with your board's port). The port depends on the computer and board. A
-normal build does not require Wi-Fi credentials or a private signing key. The release script needs
-`license_priv.pem` only to sign update metadata; never add that key to the
-repository. `-SkipUpdateMetadata` is for local dry runs only and does not
-produce a publishable release.
+normal build does not require Wi-Fi credentials or a private signing key. The
+release script needs `update_metadata_priv.pem` only to sign manager update
+metadata; never add that key to the repository. `-SkipUpdateMetadata` is for
+local dry runs only and does not produce a publishable release.
 
 ## Installation
 
@@ -165,6 +193,13 @@ produce a publishable release.
 3. Follow the step-by-step guide in **`INSTALLATION.md`** included in the release archive (flash the firmware to your ESP32-C6).
 4. Power the ESP32 via USB and connect it to your Wi-Fi.
 5. Open the web interface in your browser, let it discover your Shellys and check firmware versions.
+
+Manager update checks contact GitHub only after you click **Check for
+Updates**. Shelly firmware checks run daily and can also be started manually;
+the manager contacts Shelly devices on the local network. If a Shelly firmware
+source is unavailable, an automatic check does not show an error and leaves
+the update status unknown. A Shelly may need to contact its manufacturer's
+source for its own firmware download.
 
 On an unconfigured device, the `FirmwareManager` setup access point uses the
 hard-coded, public default password `12345678`. Both the SSID and password are
@@ -189,8 +224,7 @@ Missing a feature? Add it to the [feature board](https://uservoice.spottracker.d
 
 The source state in this repository is licensed under the Apache License 2.0;
 see [LICENSE](LICENSE). Third-party components retain their own licenses and
-notices; see [NOTICE](NOTICE) and the
-[rights and dependency overview](RIGHTS-AND-DEPENDENCIES.md).
+notices; see [NOTICE](NOTICE).
 
 This license change does not apply retroactively to previously distributed
 firmware binaries. Older downloads remain subject to the terms that accompanied

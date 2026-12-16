@@ -20,7 +20,6 @@
 
 #include "firmware_update_metadata.h"
 #include "firmware_update_model.h"
-#include "license_check.h"
 
 namespace sfm {
 namespace {
@@ -230,11 +229,6 @@ void installerTask(void* parameter) {
   } cleanup{generation};
 
   if (!isCurrent(generation)) return;
-  if (!licenseOk()) {
-    fail(generation, InstallError::LicenseInvalid,
-         installErrorDetail(InstallError::LicenseInvalid));
-    return;
-  }
   if (WiFi.status() != WL_CONNECTED) {
     fail(generation, InstallError::WifiOffline,
          installErrorDetail(InstallError::WifiOffline));
@@ -318,7 +312,7 @@ void installerTask(void* parameter) {
   client.setInsecure();  // authenticity comes from signature + SHA-256
   HTTPClient http;
   http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
   HttpSession httpSession(http, client);
 
   const String url = metadata.info.url.c_str();
@@ -328,8 +322,8 @@ void installerTask(void* parameter) {
     return;
   }
 
-  // 302 responses are not followed (redirects disabled above) and therefore
-  // cannot redirect the download to a different host (step 7.4).
+  // GitHub release assets redirect to GitHub's asset host. The downloaded
+  // bytes are still checked against the signed metadata SHA-256.
   const int code = http.GET();
   if (!isCurrent(generation)) return;
   if (code != HTTP_CODE_OK) {
@@ -438,8 +432,6 @@ String installErrorDetail(InstallError error, int httpStatus) {
   switch (error) {
     case InstallError::Busy:
       return F("Another operation is running");
-    case InstallError::LicenseInvalid:
-      return F("License invalid – update not allowed");
     case InstallError::MetadataMissing:
       return F("No valid update information available");
     case InstallError::WifiOffline:

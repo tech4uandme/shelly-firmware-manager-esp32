@@ -14,13 +14,13 @@
 #error "SELF_UPDATE_METADATA_URL in build_flags definieren"
 #endif
 
-// per board_build.embed_txtfiles eingebettet (nullterminiert).
-// Bewusst derselbe Key wie in license_check.cpp (siehe Step 0 / Hauptplan).
-extern const char pubkey_pem[] asm("_binary_src_license_pub_pem_start");
+// Per board_build.embed_txtfiles eingebettet (nullterminiert).
+extern const char updatePubkeyPem[] asm(
+  "_binary_src_update_metadata_pub_pem_start");
 
 namespace {
 
-constexpr size_t MAX_SIGNATURE_BYTES = 96;   // wie in license_check.cpp
+constexpr size_t MAX_SIGNATURE_BYTES = 96;
 constexpr size_t SHA256_BYTES = 32;
 
 MetadataResult failure(MetadataError error, int httpStatus = 0) {
@@ -65,8 +65,6 @@ bool splitMetadataBody(const String& body, String& payload,
   return payload.length() > 0 && signature.length() > 0;
 }
 
-// Temporaere lokale Duplizierung der mbedtls-Pruefung aus license_check.cpp;
-// Step 7 konsolidiert beide Pfade (optional mit eigenem Update-Key).
 bool verifySignature(const String& payload, const String& signatureB64) {
   uint8_t signature[MAX_SIGNATURE_BYTES];
   size_t signatureLength = 0;
@@ -89,8 +87,8 @@ bool verifySignature(const String& payload, const String& signatureB64) {
   mbedtls_pk_init(&pk);
   const bool ok =
     mbedtls_pk_parse_public_key(&pk,
-      reinterpret_cast<const uint8_t*>(pubkey_pem),
-      std::strlen(pubkey_pem) + 1) == 0 &&
+      reinterpret_cast<const uint8_t*>(updatePubkeyPem),
+      std::strlen(updatePubkeyPem) + 1) == 0 &&
     mbedtls_pk_verify(&pk, MBEDTLS_MD_SHA256, hash, sizeof(hash),
                       signature, signatureLength) == 0;
   mbedtls_pk_free(&pk);
@@ -188,15 +186,15 @@ MetadataResult fetchCurrentMetadata() {
 
   HTTPClient http;
   http.setTimeout(8000);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);
 
   if (!http.begin(client, SELF_UPDATE_METADATA_URL)) {
     http.end();
     return failure(MetadataError::HttpStatus);
   }
 
-  // Redirects are disabled above; a 3xx therefore lands here and is rejected
-  // as HttpStatus instead of being followed to another host (step 7.4).
+  // GitHub release assets redirect to GitHub's asset host. The response is
+  // accepted only after the embedded signature has been verified below.
   const int code = http.GET();
   if (code != HTTP_CODE_OK) {
     http.end();

@@ -25,9 +25,9 @@ inline const char* toString(InstallState state) {
 }
 
 enum class InstallError {
-  None, Busy, LicenseInvalid, MetadataMissing, WifiOffline, HttpStatus,
-  TooLarge, SizeMismatch, HashMismatch, UpdateBeginFailed,
-  UpdateWriteFailed, UpdateEndFailed,
+  None, Busy, MetadataMissing, WifiOffline, HttpStatus, TooLarge,
+  SizeMismatch, HashMismatch, UpdateBeginFailed, UpdateWriteFailed,
+  UpdateEndFailed,
   // Additional states needed by the installer task itself:
   NotNewer, Timeout, Internal
 };

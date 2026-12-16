@@ -119,7 +119,9 @@ bool isAllowedReleasePage(const std::string& page, const std::string& version) {
   std::string path;
   if (!splitAuthority(page, "https://", authority, path)) return false;
   if (!isOfficialHost(authority)) return false;
-  return path == std::string("/downloads/v") + version + "/";
+  return path == std::string(
+    "/tech4uandme/shelly-firmware-manager-esp32/releases/tag/v") +
+    version;
 }
 
 bool parseSize(const std::string& text, uint32_t& out) {
@@ -199,8 +201,9 @@ bool isUpdateAvailable(const SemVersion& current, const SemVersion& latest) {
 bool buildFirmwareUrl(const std::string& version, std::string& out) {
   SemVersion parsed;
   if (!parseVersion(version, parsed)) return false;
-  out = std::string("https://") + UPDATE_HOST + "/downloads/v" + version +
-    "/firmware.bin";
+  out = std::string("https://") + UPDATE_HOST +
+    "/tech4uandme/shelly-firmware-manager-esp32/releases/download/v" +
+    version + "/firmware.bin";
   return true;
 }
 
@@ -211,7 +214,9 @@ bool isAllowedFirmwareUrl(const std::string& url, const std::string& version) {
   std::string path;
   if (!splitAuthority(url, "https://", authority, path)) return false;
   if (!isOfficialHost(authority)) return false;
-  return path == std::string("/downloads/v") + version + "/firmware.bin";
+  return path == std::string(
+    "/tech4uandme/shelly-firmware-manager-esp32/releases/download/v") +
+    version + "/firmware.bin";
 }
 
 bool parseMetadataPayload(const std::string& line, UpdateInfo& out,

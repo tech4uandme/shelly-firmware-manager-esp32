@@ -2,6 +2,24 @@
 
 Notable changes are recorded here.
 
+## Unreleased
+
+- Remove periodic manager self-update checks and move manager release
+  metadata and firmware to signed GitHub releases, not spottracker.de.
+  Shelly firmware checks remain daily and user-triggered; automatic checks
+  keep update-source connectivity failures from appearing as device errors.
+  Local device management and discovery do not need an Internet connection.
+  The firmware sends no telemetry; see `docs/network-and-privacy.md`.
+- Remove firmware license retrieval, token/signature checks, expiry handling,
+  license upload, status fields, and license-based feature restrictions.
+  Device actions remain protected by authentication, same-origin checks,
+  store readiness, input validation, and operation busy checks. Core
+  functionality no longer depends on synchronized time. Existing license data
+  in NVS is left untouched and ignored.
+- Keep manager self-update signatures independent from licensing by naming
+  the embedded verification key `update_metadata_pub.pem` and the private
+  release signing key `update_metadata_priv.pem`.
+
 ## 1.6.1
 
 - Fix manager web authentication for concurrent browser sessions. The

@@ -2,20 +2,15 @@
 
 #include <Arduino.h>
 
-#include "firmware_check_schedule.h"
 #include "firmware_update_metadata.h"
 #include "firmware_update_model.h"
 
-// ESP32-only: RAM cache, scheduling and background task for the self-update
-// check. fetchCurrentMetadata() is the only network call and always runs in
-// the task, never in loop() or in an HTTP handler.
+// ESP32-only: RAM cache and background task for user-triggered self-update
+// checks. fetchCurrentMetadata() runs in the task, never in loop() or in an
+// HTTP handler.
 
 namespace sfm {
 
-static constexpr uint32_t SELF_UPDATE_CHECK_INTERVAL_MS =
-  6UL * 60UL * 60UL * 1000UL;
-static constexpr uint32_t SELF_UPDATE_CHECK_INITIAL_DELAY_MS =
-  5UL * 60UL * 1000UL;
 static constexpr uint32_t SELF_UPDATE_MANUAL_RATE_LIMIT_MS = 60UL * 1000UL;
 
 enum class UpdateCheckState { Disabled, Checking, None, Available, Failed };
@@ -37,8 +32,7 @@ struct SelfUpdateSnapshot {
   MetadataError error = MetadataError::None;
   String detail;
   uint32_t checkedAtMs = 0;
-  // Filled only when state == Available. Never set while the license is
-  // invalid, so no external URL leaks into /api/status.
+  // Filled only when state == Available.
   firmware_update::UpdateInfo info;
   bool available = false;
 };
@@ -46,16 +40,11 @@ struct SelfUpdateSnapshot {
 enum class SelfUpdateTriggerResult { Started, RateLimited };
 
 // Called once from setup(). Creates the mutex and, if the metadata URL was
-// compiled in, the background task. Without a URL the state stays Disabled.
+// compiled in, the task used for explicit self-update checks.
 void beginSelfUpdateService();
 
-// Called from every loop() iteration. Only cheap scheduling decisions happen
-// here; a due check is handed to the task via a task notification.
-// "licensed" is the current result of licenseOk().
-void processSelfUpdateCheck(bool licensed);
-
-// POST /api/firmware/check. Enforces the 60 s manual rate limit and returns
-// whether the check was accepted.
+// POST /api/firmware/check. Enforces the 60 s rate limit and returns whether
+// the explicitly requested check was accepted.
 SelfUpdateTriggerResult requestSelfUpdateCheck();
 
 SelfUpdateSnapshot readSelfUpdateSnapshot();

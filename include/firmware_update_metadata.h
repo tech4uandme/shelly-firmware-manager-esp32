@@ -4,7 +4,7 @@
 
 #include "firmware_update_model.h"
 
-// ESP32-only: HTTPS + signature verification for /downloads/current.txt.
+// ESP32-only: HTTPS + signature verification for GitHub's current.txt release asset.
 // Not part of [env:native]; the portable domain logic lives in
 // firmware_update_model.h.
 
@@ -24,9 +24,9 @@ struct MetadataResult {
   String detail;
 };
 
-// Blocking HTTP call (max. 8 s). No LittleFS writes, no caching. Step 3 runs
-// this in a background task. NotNewer is defined here but only evaluated in
-// Step 3; a successful read of an older version still returns ok = true.
+// Blocking HTTP call (max. 8 s). No LittleFS writes or caching. A background
+// task runs this only after a user-triggered check. A successful read of an
+// older version still returns ok = true.
 MetadataResult fetchCurrentMetadata();
 
 // User-facing text for an error class. httpStatus is only used for HttpStatus.

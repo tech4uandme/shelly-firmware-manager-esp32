@@ -34,15 +34,15 @@ if ($LASTEXITCODE -ne 0) {
   throw "Unable to read the Git revision."
 }
 
-# Selbstupdate-Metadaten (Step 6): Releases brauchen den gitignorten
+# Selbstupdate-Metadaten: Releases brauchen den gitignorten
 # Signaturschluessel. Ohne ihn scheitert der Lauf, bevor gebaut wird.
-$updateSigningKey = Join-Path $projectRoot "license_priv.pem"
+$updateSigningKey = Join-Path $projectRoot "update_metadata_priv.pem"
 if ($SkipUpdateMetadata) {
   Write-Warning "SkipUpdateMetadata is set: this run creates NO signed current.txt. The output is a local dry run only and must not be published as a firmware release."
 }
 else {
   if (-not (Test-Path $updateSigningKey -PathType Leaf)) {
-    throw "Update metadata signing requires license_priv.pem in the project root (gitignored). Provide the key, or use -SkipUpdateMetadata for a local dry run only."
+    throw "Update metadata signing requires update_metadata_priv.pem in the project root (gitignored). Provide the key, or use -SkipUpdateMetadata for a local dry run only."
   }
   # Vor dem Build pruefen, damit ein fehlendes openssl nicht erst nach dem
   # Bau und nach Anlegen des Release-Verzeichnisses auffaellt.
@@ -190,6 +190,14 @@ vergleichen. Nur unveränderte Artefakte installieren.
    WLAN- sowie Manager-Zugangsdaten einrichten. Danach ist das Dashboard
    unter der vom Router vergebenen IP-Adresse erreichbar.
 
+Die Firmware startet keine regelmäßigen Manager-Updateprüfungen und sendet
+keine Telemetrie. Shelly-Firmwarechecks laufen täglich und zusätzlich nach
+Nutzeraktion; bei nicht erreichbarer Firmwarequelle zeigt ein automatischer
+Check keinen Fehler an. Manager-Updatechecks benötigen eine Nutzeraktion und
+Internetzugang zu GitHub. Shelly-Geräte können für ihren eigenen
+Firmwareabruf eine Herstellerquelle benötigen. Lokale Verwaltung und
+Discovery funktionieren ohne Internet.
+
 Es wird kein vollständiges Löschen des Flashs ausgeführt. Die
 Flashadressen und Partitionstabelle sind für die konfigurierte
 4-MB-ESP32-C6-Konfiguration vorgesehen.
@@ -284,6 +292,13 @@ Install only unmodified artifacts.
    (password `12345678`), open `http://192.168.4.1/`, and set up the
    Wi-Fi and manager credentials. The dashboard is then available at the
    IP address assigned by your router.
+
+The firmware does not perform periodic manager update checks and sends no
+telemetry. Shelly firmware checks run daily and also on user action; an
+automatic check does not show an error when its firmware source is
+unreachable. Manager update checks require user action and Internet access to
+GitHub. Shelly devices may need a manufacturer source for their own firmware
+downloads. Local management and discovery work without Internet access.
 
 The flash is not fully erased. The flash addresses and partition table are
 intended for the configured 4 MB ESP32-C6 configuration.

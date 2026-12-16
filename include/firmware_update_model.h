@@ -8,8 +8,8 @@ namespace firmware_update {
 
 // One OTA app slot in ota_4mb.csv: 0x1E0000 bytes.
 static constexpr uint32_t MAX_FIRMWARE_SIZE_BYTES = 1966080;
-static constexpr const char* UPDATE_HOST = "spottracker.de";
-static constexpr const char* UPDATE_ALT_HOST = "www.spottracker.de";
+static constexpr const char* UPDATE_HOST = "github.com";
+static constexpr const char* UPDATE_ALT_HOST = "www.github.com";
 
 struct SemVersion {
   uint16_t major = 0;
