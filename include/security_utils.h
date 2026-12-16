@@ -90,6 +90,12 @@ inline bool accessAllowed(bool credentialsAreConfigured, bool authenticated) {
   return credentialsAreConfigured && authenticated;
 }
 
+inline bool managerOperationAllowed(bool firmwareUpdateBusy,
+                                    bool deviceUpdateBusy,
+                                    bool backupBusy) {
+  return !firmwareUpdateBusy && !deviceUpdateBusy && !backupBusy;
+}
+
 inline bool isSameOrigin(const char* origin, const char* host) {
   const char prefix[] = "http://";
   if (!origin || !host || !host[0]) return false;

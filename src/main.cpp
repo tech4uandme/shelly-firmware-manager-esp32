@@ -45,11 +45,9 @@ static const char* HOSTNAME = "shelly-manager";
 static constexpr size_t MAX_LABEL_LENGTH = 40;
 static constexpr size_t MAX_REQUEST_LENGTH = 512;
 static constexpr size_t MAX_SHELLY_RESPONSE_LENGTH = 4096;
-static constexpr size_t MAX_CHECK_LOG_BODY_LENGTH = 1024;
 static constexpr char AUTH_REALM[] = "Shelly Firmware Manager";
 static constexpr size_t MAX_DISCOVERY_CANDIDATES = sfm::MAX_MANAGED_DEVICES;
 static constexpr uint32_t DISCOVERY_HTTP_TIMEOUT_MS = 1200;
-static constexpr size_t MAX_DISCOVERY_LOG_BODY_LENGTH = 512;
 static constexpr uint32_t BACKUP_TRANSFER_TIMEOUT_MS = 600000;
 // Provisional safety limit until Issue 0 has measured real archive sizes.
 // A transfer above this limit is aborted and must never be reported as success.
@@ -448,30 +446,10 @@ void setDeviceError(sfm::Device& device, sfm::DeviceError error, int httpCode = 
   device.firmwareStatus = sfm::FirmwareStatus::Error;
 }
 
-void logDiscoveryResponseBody(const IPAddress& ip, const char* path,
-                              const String& body) {
-  const size_t length = body.length();
-  const size_t loggedLength = length < MAX_DISCOVERY_LOG_BODY_LENGTH
-    ? length : MAX_DISCOVERY_LOG_BODY_LENGTH;
-  Serial.printf("[DISCOVERY] Response body begin: ip=%s path=%s bytes=%u\n",
-    ip.toString().c_str(), path, static_cast<unsigned>(length));
-  for (size_t i = 0; i < loggedLength; ++i) {
-    const uint8_t value = static_cast<uint8_t>(body[i]);
-    if (value == '\r') {
-      Serial.print("\\r");
-    } else if (value == '\n') {
-      Serial.print("\\n");
-    } else if (value == '\t') {
-      Serial.print("\\t");
-    } else if (value < 0x20 || value == 0x7f) {
-      Serial.printf("\\x%02X", value);
-    } else {
-      Serial.write(value);
-    }
-  }
-  if (loggedLength < length) Serial.print("... [truncated]");
-  Serial.println();
-  Serial.println("[DISCOVERY] Response body end");
+void logDiscoveryResponseSummary(const IPAddress& ip, const char* path,
+                                 const String& body) {
+  Serial.printf("[DISCOVERY] Response body omitted: ip=%s path=%s bytes=%u\n",
+    ip.toString().c_str(), path, static_cast<unsigned>(body.length()));
 }
 
 bool persistDevices() {
@@ -514,27 +492,8 @@ bool httpGet(const String& url, String& body, int& code) {
 
 void logCheckResponse(const sfm::Device& device, const char* path,
                       int code, const String& body) {
-  const size_t length = body.length();
-  const size_t loggedLength = length < MAX_CHECK_LOG_BODY_LENGTH
-    ? length : MAX_CHECK_LOG_BODY_LENGTH;
-  Serial.printf("[CHECK] Shelly HTTP response: ip=%s path=%s code=%d bytes=%u\n",
-    device.ip.c_str(), path, code, static_cast<unsigned>(length));
-  for (size_t i = 0; i < loggedLength; ++i) {
-    const uint8_t value = static_cast<uint8_t>(body[i]);
-    if (value == '\r') {
-      Serial.print("\\r");
-    } else if (value == '\n') {
-      Serial.print("\\n");
-    } else if (value == '\t') {
-      Serial.print("\\t");
-    } else if (value < 0x20 || value == 0x7f) {
-      Serial.printf("\\x%02X", value);
-    } else {
-      Serial.write(value);
-    }
-  }
-  if (loggedLength < length) Serial.print("... [truncated]");
-  Serial.println();
+  Serial.printf("[CHECK] Shelly HTTP response body omitted: ip=%s path=%s code=%d bytes=%u\n",
+    device.ip.c_str(), path, code, static_cast<unsigned>(body.length()));
 }
 
 bool checkHttpGet(const sfm::Device& device, const char* path,
@@ -811,8 +770,8 @@ bool checkGen2(sfm::Device& d, bool automaticCheck = false) {
       clearUnavailableFirmwareStatus(d);
       return true;
     }
-    Serial.printf("[CHECK] Shelly.CheckForUpdate parse failed: error=%s detail=%s\n",
-      sfm::adapterErrorMessage(update.error), update.errorDetail);
+    Serial.printf("[CHECK] Shelly.CheckForUpdate parse failed: error=%s\n",
+      sfm::adapterErrorMessage(update.error));
     setDeviceError(d, update.error);
     return false;
   }
@@ -3705,7 +3664,7 @@ bool getDiscoveryResponse(const IPAddress& ip, const char* path, String& body) {
     Serial.printf("[DISCOVERY] HTTP response received: ip=%s path=%s code=%d bytes=%u\n",
       ip.toString().c_str(), path, code, static_cast<unsigned>(body.length()));
     if (strcmp(path, "/rpc/Shelly.GetDeviceInfo") == 0) {
-      logDiscoveryResponseBody(ip, path, body);
+      logDiscoveryResponseSummary(ip, path, body);
     }
   }
   http.end();
@@ -4085,7 +4044,7 @@ void handleOtaUpload() {
 
   if (otaUploadBusyRejected) {
     server.send(409, "application/json; charset=utf-8",
-                "{\"error\":\"Manager-Firmware-Update läuft\"}");
+                "{\"error\":\"A firmware update or backup is active\"}");
   } else {
     server.send(otaUploadFailed ? 500 : 400, "text/plain; charset=utf-8",
                 otaUploadError);
@@ -4129,10 +4088,12 @@ void handleOtaUploadChunk() {
       otaResponseSent = true;
       return;
     }
-    if (firmwareInstallBusy()) {
+    if (!sfm::managerOperationAllowed(firmwareInstallBusy(),
+                                      hasPendingOrActiveUpdate(),
+                                      hasActiveBackup())) {
       otaUploadFailed = true;
       otaUploadBusyRejected = true;
-      otaUploadError = "Manager-Firmware-Update läuft";
+      otaUploadError = "A firmware update or backup is active";
       return;
     }
 
@@ -4389,6 +4350,7 @@ void handleConfigExport() {
   }
   server.sendHeader("Content-Disposition",
                     String("attachment; filename=\"") + file->downloadName + "\"");
+  addNoStoreHeaders();
   server.send(200, "application/json; charset=utf-8", body);
 }
 
@@ -4668,8 +4630,8 @@ bool startConfigurationAccessPoint() {
     return false;
   }
   configPortalActive = true;
-  Serial.printf("Configuration AP: %s, password: %s, address: %s\n",
-                CONFIG_AP_SSID, CONFIG_AP_PASSWORD, WiFi.softAPIP().toString().c_str());
+  Serial.printf("Configuration AP: %s, address: %s\n",
+                CONFIG_AP_SSID, WiFi.softAPIP().toString().c_str());
   return true;
 }
 

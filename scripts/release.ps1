@@ -152,6 +152,14 @@ diesem Release gelieferte Partitionstabelle. Boardrevision und Flashgröße
 vor dem Flashen prüfen. Die Firmware ist ein Prototyp und nicht
 hardwarezertifiziert.
 
+## Sicherheit vor der Installation
+
+Weboberfläche und OTA verwenden unverschlüsseltes HTTP. Der Setup-Access-Point
+hat das öffentliche Standardpasswort `12345678`. Sofort ein langes,
+einzigartiges Manager-Passwort einrichten, das Gerät nur in einem
+vertrauenswürdigen und nicht aus dem Internet erreichbaren WLAN verwenden
+und Backuparchive wie Geheimnisse behandeln.
+
 ## Prüfsummen prüfen
 
 In PowerShell im Verzeichnis dieser Anleitung:
@@ -245,7 +253,9 @@ die vollständigen Schritte oben ausführen.
 
 Die Weboberfläche und der OTA-Upload verwenden in dieser Firmware
 unverschlüsseltes HTTP. OTA nur in einem vertrauenswürdigen lokalen Netz
-verwenden. Zugangsdaten nicht wiederverwenden.
+verwenden. Manuelles OTA prüft keine Release-Signatur oder unabhängigen
+Hash; nur Dateien aus einer vertrauenswürdigen Quelle installieren und
+SHA-256-Werte mit einer unabhängigen Angabe vergleichen.
 '@
 
 $installationGuideEn = @'
@@ -254,6 +264,13 @@ $installationGuideEn = @'
 This guide applies to an ESP32-C6 board with 4 MB flash and the partition
 table shipped with this release. Check the board revision and flash size
 before flashing. The firmware is a prototype and not hardware-certified.
+
+## Security before installation
+
+The web interface and OTA use unencrypted HTTP. The setup access point has
+the public default password `12345678`. Immediately set a long, unique
+manager password, use the device only on a trusted Wi-Fi network that is not
+reachable from the Internet, and treat backup archives as secrets.
 
 ## Verify checksums
 
@@ -344,7 +361,9 @@ For a first installation, use the full steps above instead.
 ## Security notice
 
 The web interface and OTA upload use unencrypted HTTP in this firmware.
-Use OTA only in a trusted local network. Do not reuse credentials.
+Use OTA only in a trusted local network. Manual OTA does not verify a
+release signature or independent hash; install files only from a trusted
+source and compare SHA-256 values with an independent reference.
 '@
 
 $installationGuide = $installationGuide.Replace("__VERSION__", $version)

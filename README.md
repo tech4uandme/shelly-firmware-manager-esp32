@@ -69,6 +69,14 @@ veröffentlichbares Release.
 
 ## Installation
 
+> **Sicherheit vor der Installation:** Weboberfläche und OTA verwenden
+> unverschlüsseltes HTTP. Im Setup-Access-Point gilt das öffentliche
+> Standardpasswort `12345678`. Richte sofort ein langes, einzigartiges
+> Manager-Passwort ein, nutze das Gerät nur in einem vertrauenswürdigen,
+> nicht aus dem Internet erreichbaren WLAN und behandle Backup-Downloads
+> wie Geheimnisse. Details: [Daten- und Sicherheitsübersicht](docs/network-and-privacy.md)
+> und [Meldung von Sicherheitslücken](SECURITY.md).
+
 1. ZIP-Archiv aus den [Releases](../../releases) oder von [spottracker.de/downloads](https://spottracker.de/downloads) herunterladen.
 2. Archiv entpacken.
 3. Der im Release-Archiv enthaltenen Schritt-für-Schritt-Anleitung **`INSTALLATION.md`** folgen (Firmware auf den ESP32-C6 flashen).
@@ -85,9 +93,12 @@ Firmwareabruf selbst eine Herstellerquelle benötigen.
 
 Bei einem noch nicht konfigurierten Gerät verwendet der Setup-Access-Point
 `FirmwareManager` das fest eingebaute, öffentliche Standardpasswort
-`12345678`. SSID und Passwort werden über die serielle Konsole ausgegeben.
+`12345678`. SSID und IP-Adresse werden über die serielle Konsole ausgegeben;
+das Passwort wird nicht protokolliert.
 
-Hilfe beim Flashen oder bei der Einrichtung: [support@spottracker.de](mailto:support@spottracker.de)
+Hilfe beim Flashen oder bei der Einrichtung:
+[support@spottracker.de](mailto:support@spottracker.de). Sicherheitsprobleme
+bitte vertraulich gemäß [SECURITY.md](SECURITY.md) melden.
 
 ## ESP32 statt Server
 
@@ -188,6 +199,13 @@ local dry runs only and does not produce a publishable release.
 
 ## Installation
 
+> **Security before installation:** The web interface and OTA use
+> unencrypted HTTP. The setup access point has the public default password
+> `12345678`. Immediately set a long, unique manager password; use the device
+> only on a trusted Wi-Fi network that is not reachable from the Internet;
+> and treat backup downloads as secrets. Details: [data and security overview](docs/network-and-privacy.md)
+> and [vulnerability reporting](SECURITY.md).
+
 1. Download the ZIP archive from the [Releases](../../releases) or from [spottracker.de/en/downloads](https://spottracker.de/en/downloads).
 2. Unzip it.
 3. Follow the step-by-step guide in **`INSTALLATION.md`** included in the release archive (flash the firmware to your ESP32-C6).
@@ -202,10 +220,12 @@ the update status unknown. A Shelly may need to contact its manufacturer's
 source for its own firmware download.
 
 On an unconfigured device, the `FirmwareManager` setup access point uses the
-hard-coded, public default password `12345678`. Both the SSID and password are
-printed to the serial console.
+hard-coded, public default password `12345678`. The SSID and IP address are
+printed to the serial console, but the password is not logged.
 
-Need help flashing or setting up? Contact [support@spottracker.de](mailto:support@spottracker.de)
+Need help flashing or setting up? Contact
+[support@spottracker.de](mailto:support@spottracker.de). Please report
+security issues confidentially as described in [SECURITY.md](SECURITY.md).
 
 ## ESP32 instead of a server
 

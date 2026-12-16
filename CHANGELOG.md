@@ -4,6 +4,12 @@ Notable changes are recorded here.
 
 ## Unreleased
 
+- Document credential storage, data retention and deletion, backup handling,
+  HTTP boundaries, threat assumptions, and coordinated vulnerability
+  disclosure in German and English. Stop logging raw Shelly response bodies
+  and the setup AP password; apply no-store headers to configuration exports.
+  Manual OTA now rejects
+  uploads while a device update or backup is active.
 - Remove periodic manager self-update checks and move manager release
   metadata and firmware to signed GitHub releases, not spottracker.de.
   Shelly firmware checks remain daily and user-triggered; automatic checks
