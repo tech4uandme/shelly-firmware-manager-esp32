@@ -1,0 +1,160 @@
+# Changelog
+
+Notable changes are recorded here.
+
+## 1.6.1
+
+- Fix manager web authentication for concurrent browser sessions. The
+  previous Digest challenge stored one nonce and opaque value globally in the
+  Arduino `WebServer`, so opening the UI in another device could invalidate
+  the first device's current authentication. The UI now uses stateless HTTP
+  Basic authentication and supports independent login sessions.
+- After a successful manual firmware upload, automatically open the dashboard
+  once the manager restarts instead of remaining on the upload page.
+- Replace Wi-Fi and BLE device action text buttons with compact icon buttons
+  and descriptive tooltips to prevent them from wrapping.
+- Add a Shelly Firmware Manager logo to the dashboard header, aligned with the
+  content below.
+
+## 1.6.0
+
+- Add an automatic manager self-update check: with a valid license and WiFi
+  the manager fetches the signed metadata file
+  `https://spottracker.de/downloads/current.txt` every 6 hours (first check
+  5 minutes after boot), verifies its ECDSA-P-256/SHA-256 signature, and
+  compares versions. A newer release is shown as a badge on the
+  "Firmware Update" nav link and an update card with release page, SHA-256,
+  and size. The confirmed "Update installieren" CTA makes the manager
+  download the binary itself, verify the SHA-256 while streaming, and flash
+  only after successful verification. No installation without an explicit
+  confirmed click; no downgrades or pre-releases. Manual file upload under
+  `/update` remains the fallback. Self-update is blocked while device
+  updates, backups, or manual OTA uploads are active.
+- Add `POST /api/firmware/check` and `POST /api/firmware/update` plus new
+  `/api/status` fields for check and install state, progress, and errors.
+- Sign update metadata in the release process: `scripts/release.ps1` now
+  calls the new `scripts/sign_update_metadata.ps1` to create a signed
+  `current.txt` in every release directory. Releases require the gitignored
+  `license_priv.pem` and fail without it; `-SkipUpdateMetadata` exists only
+  for local dry runs and warns in the log. `scripts/check_site_i18n.py`
+  additionally validates that `site/downloads/current.txt` matches the
+  highest published release manifest.
+- Harden the manager self-update path (step 7): the installer now applies the
+  same stable-only/no-downgrade policy as the dashboard check, rejects
+  bodies with bytes beyond the signed size, and documents the boundary and
+  soak-test protocol in `docs/firmware-self-update-acceptance.md`. The
+  dashboard shows the last self-update check time and state. Decisions: keep
+  the shared ECDSA signing key (no separate update key) and keep
+  `setInsecure()` (no TLS/CA hardening); authenticity remains signature plus
+  SHA-256. Hardware acceptance is still pending, so there is no release
+  sign-off yet.
+- Fix the license refresh interval: a 32-bit overflow in `pdMS_TO_TICKS()`
+  shortened the intended 6-hour delay to about 2 minutes. The tick conversion
+  now uses 64-bit intermediate arithmetic.
+
+- Fix a `loopTask` stack overflow (Guru Meditation: stack protection fault)
+  during `/config/import`. The three import branches are now separate
+  non-inlined functions, and the ~15 KiB BLE inventory snapshot is allocated
+  on the heap instead of the stack.
+- Fix `/config/import` hanging after a failed or cancelled browser upload.
+  Stale upload state no longer blocks the next request, and authentication is
+  checked in the final handler instead of in the middle of the multipart body.
+- Enlarge both OTA app slots from 0x1C0000 to 0x1E0000 (1.75 to 1.875 MiB)
+  and shrink LittleFS from 0x70000 to 0x30000 (448 to 192 KiB) in
+  `ota_4mb.csv`. Existing devices need a full flash with the new
+  `partitions.bin`; export configuration, devices and BLE inventory first.
+  The update history cannot be exported and is lost when the data partition
+  moves from `0x390000` to `0x3D0000`.
+- Block all device actions and background scans when the license is invalid.
+  WiFi/BLE removal stays available; discovery, BLE scans, background scans,
+  firmware checks/updates, and backup actions are rejected by the server and
+  disabled in the web UI.
+- Add an English version of the project and download pages under `/en/`,
+  including reciprocal hreflang metadata, bilingual sitemap and llms files,
+  and shared assets.
+- Ship bilingual installation guides (`INSTALLATION.md`,
+  `INSTALLATION.en.md`) with future releases.
+- Remove the `/downloads/latest/` alias and its duplicated binaries; all
+  download links now point directly to the versioned release directory
+  (`/downloads/v<version>/`).
+
+## 1.5.0
+
+- Add an automatic daily firmware check for all managed WLAN devices. It runs
+  independently of manual checks, starts 60 seconds after boot and repeats
+  every 24 hours of uptime, pausing while WiFi is unavailable or an update or
+  backup is active.
+- Add bulk firmware updates: select multiple eligible WLAN devices in the
+  web UI and queue them for the chosen Stable/Beta channel in one confirmed
+  `POST /api/update/bulk` request. The batch is persisted atomically, and
+  ineligible devices are skipped with per-device reasons.
+- Raise the update-history limit to the maximum managed device count (50)
+  and enlarge the persisted update store accordingly.
+- Add device-list backup eligibility so the Backup action can be disabled
+  before any device access, with per-device reasons. The detailed live
+  capability check still runs when a backup starts.
+- Add manual configuration backups for supported WLAN devices. The web UI
+  creates a backup job, streams the Shelly ZIP archive directly to the
+  browser, and keeps persistent metadata (device, model, generation,
+  firmware, trigger, state, size, SHA-256, and export status). Archive
+  contents are not stored on the manager, so a new backup is required for
+  another export. Automatic backups before firmware updates remain future
+  work.
+- Add a fail-closed backup capability check. Gen1 devices and documented
+  model exclusions are reported as unsupported; unvalidated Gen2+ models,
+  missing authentication, and unreachable devices are reported as unknown
+  or unavailable. Active firmware updates and backups block each other.
+- Add `GET /api/backups/capability`, `GET /api/backups/jobs`,
+  `POST /api/backups`, `POST /api/backups/download`,
+  `POST /api/backups/cancel`, and `POST /api/backups/delete`. All routes
+  require manager authentication; mutating routes also enforce same-origin.
+- Limit backup archives to 1 MiB and transfers to 10 minutes, calculate
+  SHA-256 while streaming, and mark an export successful only after the
+  complete stream and a valid digest.
+- Add host unit tests for the backup model, transport, and metadata codec.
+- Document backup compatibility findings, the implementation plan, and the
+  project roadmap; link the firmware archive in the README.
+- Add a public download site for firmware 1.3.2 with installation guide,
+  checksums, sitemap/robots metadata, structured data, favicon, and an
+  IONOS Deploy Now workflow.
+
+## 1.3.2
+
+- Load the web UI data endpoints sequentially instead of with `Promise.all`
+  to make the root page more robust.
+- Let device lists pass scrolling to the page at the top and bottom edges.
+- Decode BTHome button events and show them in the BLE device details.
+- Add BLE device filtering and support additional BTHome object types.
+- Add progress-aware refresh and duplicate-action guards for firmware checks
+  in the web UI.
+- Raise the maximum number of BLE devices to 50 and improve header
+  navigation.
+- Add an API and UI action to reset the update history; reset is refused
+  while updates are queued or running.
+- Split WLAN and BLE devices into collapsible panels with sticky table
+  headers and streamlined filters.
+- Recover the BLE scan state when the completion callback is missed and
+  link device IP addresses in the WLAN list.
+- Add busy and progress feedback for device actions, mark active update
+  jobs, and refresh faster while work is in progress.
+- Add active update detection and improve device state reporting.
+- Enhance BLE background scanning and decode additional BTHome objects.
+- Add OTA firmware upload through the authenticated web UI.
+- Persist configuration in LittleFS, remove embedded credentials, use a
+  fixed setup access point, and support optional static IP configuration.
+- Add BLE inventory codec and persistence.
+- Add bulk firmware checks for WLAN devices, device removal for WLAN and
+  BLE devices, WiFi details, and BLE details in the web UI.
+- Fix the `serviceUuids` type check to use `JsonArrayConst`.
+
+## 0.1.0
+
+- Initial versioned ESP32-C6 firmware release workflow.
+- Show firmware version, Git revision, and PlatformIO build environment in
+  the authenticated system-status API and web interface.
+- Package bootloader, partition table, and firmware with a JSON manifest
+  and SHA-256 checksums from a clean checkout.
+- Document installation, recovery, configuration backup/restore, and
+  generation/model support boundaries.
+- No direct BLU firmware OTA; consult the release documentation and
+  Session 8 decision for supported official update paths.

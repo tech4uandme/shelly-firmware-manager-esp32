@@ -1,0 +1,37 @@
+.pio/
+/.vscode/
+/AGENTS.md
+/docs/
+
+# Local credentials and signing material
+/include/secrets*.h
+**/license_priv*.pem
+**/*_priv*.pem
+**/*_private*.pem
+*.key
+*.p12
+*.pfx
+.env
+.env.*
+*.local
+*.local.*
+**/credentials.*
+**/secrets.*
+
+# Machine-specific PlatformIO settings
+/platformio_override.ini
+/platformio.local.ini
+
+# Build and release output
+/release*/
+*.bin
+*.elf
+*.hex
+*.map
+
+# Local device data and backups
+/backups/
+/backup/
+*.bak
+*.backup
+*.backup.*
