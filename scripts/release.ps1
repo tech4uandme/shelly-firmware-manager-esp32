@@ -33,6 +33,21 @@ $version = (Get-Content (Join-Path $projectRoot "VERSION") -Raw).Trim()
 if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
   throw "VERSION must contain a semantic version such as 0.1.0."
 }
+$releaseTag = "v$version"
+if (-not $SkipUpdateMetadata) {
+  $tagRevisionOutput = & git -C $projectRoot rev-parse --verify "refs/tags/$releaseTag^{commit}" 2>$null
+  if ($LASTEXITCODE -ne 0) {
+    throw "Signed releases require the version tag '$releaseTag' to exist."
+  }
+  $tagRevision = ($tagRevisionOutput | Out-String).Trim()
+  $headRevision = (& git -C $projectRoot rev-parse HEAD).Trim()
+  if ($LASTEXITCODE -ne 0) {
+    throw "Unable to read the Git revision."
+  }
+  if ($tagRevision -ne $headRevision) {
+    throw "Release tag '$releaseTag' must point to the checked-out source revision."
+  }
+}
 $revision = (& git -C $projectRoot rev-parse --short=12 HEAD).Trim()
 if ($LASTEXITCODE -ne 0) {
   throw "Unable to read the Git revision."
