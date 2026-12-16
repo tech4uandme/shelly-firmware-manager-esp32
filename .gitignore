@@ -7,6 +7,7 @@
 !/docs/network-and-privacy.md
 !/docs/dependency-management.md
 /RIGHTS-AND-DEPENDENCIES.md
+/BUILD_RELEASE.md
 
 # Local credentials and signing material
 /include/secrets*.h

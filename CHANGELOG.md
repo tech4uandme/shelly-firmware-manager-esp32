@@ -2,7 +2,7 @@
 
 Notable changes are recorded here.
 
-## Unreleased
+## 2.0.0
 
 - Add pinned CI for native Unity tests, ESP32 builds, repository secret
   hygiene, and unsigned release dry runs. Release checks now verify manifest
