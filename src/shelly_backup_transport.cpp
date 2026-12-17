@@ -81,7 +81,7 @@ bool readProvisioning(JsonVariantConst value, BackupProvisioningState& state) {
 }
 
 bool methodIsAvailable(JsonVariantConst methods, const char* method) {
-  if (!methods.is<JsonArray>()) return false;
+  if (!methods.is<JsonArrayConst>()) return false;
   for (JsonVariantConst item : methods.as<JsonArrayConst>()) {
     if (item.is<const char*>() && strcmp(item.as<const char*>(), method) == 0)
       return true;
@@ -98,11 +98,33 @@ bool backupMethodsAvailable(const char* body, size_t length, bool& available) {
     return false;
   }
   JsonVariantConst methods = document["result"]["methods"];
-  if (!methods.is<JsonArray>()) methods = document["methods"];
-  if (!methods.is<JsonArray>()) return false;
+  if (!methods.is<JsonArrayConst>()) methods = document["methods"];
+  if (!methods.is<JsonArrayConst>()) return false;
   available = methodIsAvailable(methods, "Sys.CreateBackup") &&
               methodIsAvailable(methods, "Sys.DownloadBackup");
   return true;
+}
+
+bool restoreMethodsAvailable(const char* body, size_t length,
+                             bool& available) {
+  JsonDocument document;
+  if (!body || !length ||
+      deserializeJson(document, body, length,
+                      DeserializationOption::NestingLimit(6)) ||
+      !document.is<JsonObject>()) {
+    return false;
+  }
+  JsonVariantConst methods = document["result"]["methods"];
+  if (!methods.is<JsonArrayConst>()) methods = document["methods"];
+  if (!methods.is<JsonArrayConst>()) return false;
+  available = methodIsAvailable(methods, "Sys.UploadBackup") &&
+              methodIsAvailable(methods, "Sys.RestoreBackup");
+  return true;
+}
+
+void logBackupInspectFailure(const char* stage, BackupErrorCode error) {
+  Serial.printf("[BACKUP] capability inspect failed at %s: %s\n", stage,
+                backupErrorCodeName(error));
 }
 
 std::string makeRpcRequest(uint32_t requestId, const char* method) {
@@ -123,7 +145,7 @@ bool readProvisioningResponse(const std::string& body,
     return false;
   }
   JsonVariantConst result = document["result"];
-  if (!result.is<JsonObject>()) result = document.as<JsonVariantConst>();
+  if (!result.is<JsonObjectConst>()) result = document.as<JsonVariantConst>();
   return readProvisioning(result["provision"], provisioning);
 }
 
@@ -140,7 +162,7 @@ ShellyBackupHttpTransport::ShellyBackupHttpTransport(
 
 BackupErrorCode ShellyBackupHttpTransport::postRpc(
     const Device& device, const std::string& payload, uint32_t timeoutMs,
-    std::string& response) {
+    std::string& response, bool sensitivePayload) {
   if (device.ip.empty() || timeoutMs == 0)
     return BackupErrorCode::DeviceUnreachable;
 
@@ -152,6 +174,8 @@ BackupErrorCode ShellyBackupHttpTransport::postRpc(
   http.addHeader("Content-Type", "application/json");
   std::vector<uint8_t> requestBytes(payload.begin(), payload.end());
   const int statusCode = http.POST(requestBytes.data(), requestBytes.size());
+  if (sensitivePayload)
+    std::fill(requestBytes.begin(), requestBytes.end(), 0);
   if (statusCode < 200 || statusCode >= 300) {
     http.end();
     return classifyBackupHttpFailure(statusCode);
@@ -200,12 +224,20 @@ BackupErrorCode ShellyBackupHttpTransport::inspect(
     capability.deviceAuthenticationRequired = true;
     return BackupErrorCode::None;
   }
-  if (error != BackupErrorCode::None) return error;
+  if (error != BackupErrorCode::None) {
+    logBackupInspectFailure("Shelly.GetDeviceInfo RPC", error);
+    return error;
+  }
 
   const AdapterResult deviceInfo = parseGen2DeviceInfo(response.c_str());
-  if (deviceInfo.error != DeviceError::None)
+  if (deviceInfo.error != DeviceError::None) {
+    Serial.printf("[BACKUP] capability inspect failed parsing Shelly.GetDeviceInfo: %s (%s, %u bytes)\n",
+                  adapterErrorMessage(deviceInfo.error),
+                  deviceInfo.errorDetail[0] ? deviceInfo.errorDetail : "no detail",
+                  static_cast<unsigned>(response.size()));
     return deviceInfo.error == DeviceError::Authentication
       ? BackupErrorCode::AuthenticationRequired : BackupErrorCode::CompatibilityUnknown;
+  }
   capability.reachable = true;
   capability.generation = deviceInfo.device.generation;
   capability.modelFirmwareValidated = validationPolicy_.modelFirmwareValidated &&
@@ -215,10 +247,12 @@ BackupErrorCode ShellyBackupHttpTransport::inspect(
   JsonDocument deviceInfoDocument;
   if (deserializeJson(deviceInfoDocument, response.c_str(), response.size(),
                       DeserializationOption::NestingLimit(6))) {
+    Serial.println("[BACKUP] capability inspect failed parsing Shelly.GetDeviceInfo JSON");
     return BackupErrorCode::CompatibilityUnknown;
   }
   JsonVariantConst result = deviceInfoDocument["result"];
-  if (!result.is<JsonObject>()) result = deviceInfoDocument.as<JsonVariantConst>();
+  if (!result.is<JsonObjectConst>())
+    result = deviceInfoDocument.as<JsonVariantConst>();
   if (result["auth_en"].is<bool>()) {
     capability.deviceAuthenticationRequired =
       result["auth_en"].as<bool>();
@@ -243,6 +277,7 @@ BackupErrorCode ShellyBackupHttpTransport::inspect(
     readProvisioningResponse(response, capability.provisioning);
   } else if (error != BackupErrorCode::None &&
              error != BackupErrorCode::MethodUnavailable) {
+    logBackupInspectFailure("Sys.GetStatus RPC", error);
     return error;
   }
 
@@ -263,11 +298,82 @@ BackupErrorCode ShellyBackupHttpTransport::inspect(
       capability.downloadMethod = methodsAvailable
         ? BackupMethodAvailability::Available
         : BackupMethodAvailability::Unavailable;
+      if (!methodsAvailable) {
+        Serial.println("[BACKUP] capability inspect: Shelly.ListMethods omitted a required backup method");
+      }
+    } else {
+      Serial.println("[BACKUP] capability inspect failed parsing Shelly.ListMethods response");
     }
   } else if (error != BackupErrorCode::MethodUnavailable) {
+    logBackupInspectFailure("Shelly.ListMethods RPC", error);
     return error;
+  } else {
+    logBackupInspectFailure("Shelly.ListMethods RPC", error);
   }
   return BackupErrorCode::None;
+}
+
+BackupErrorCode ShellyBackupHttpTransport::inspectRestoreTarget(
+    const Device& device, std::string& appName, uint32_t timeoutMs) {
+  appName.clear();
+  if (device.generation == Generation::Gen1 ||
+      !validationPolicy_.modelFirmwareValidated ||
+      validationPolicy_.documentedModelExclusion ||
+      device.stableId.empty() || device.model.empty() ||
+      device.firmware.empty() || timeoutMs == 0) {
+    return BackupErrorCode::CompatibilityUnknown;
+  }
+
+  const uint32_t startedAt = millis();
+  const auto remainingTimeout = [&]() -> uint32_t {
+    const uint32_t elapsed = millis() - startedAt;
+    return elapsed >= timeoutMs ? 0 : timeoutMs - elapsed;
+  };
+  std::string response;
+  uint32_t remaining = remainingTimeout();
+  if (remaining == 0) return BackupErrorCode::DeviceUnreachable;
+  BackupErrorCode error = postRpc(
+    device, makeRpcRequest(nextRequestId(nextRequestId_),
+                           "Shelly.GetDeviceInfo"),
+    remaining, response);
+  if (error != BackupErrorCode::None) return error;
+
+  const AdapterResult parsedInfo = parseGen2DeviceInfo(response.c_str());
+  if (parsedInfo.error != DeviceError::None ||
+      parsedInfo.device.stableId != device.stableId ||
+      parsedInfo.device.model != device.model ||
+      parsedInfo.device.firmware != device.firmware) {
+    return BackupErrorCode::CompatibilityUnknown;
+  }
+
+  JsonDocument deviceInfoDocument;
+  if (deserializeJson(deviceInfoDocument, response.c_str(), response.size(),
+                      DeserializationOption::NestingLimit(6))) {
+    return BackupErrorCode::CompatibilityUnknown;
+  }
+  JsonVariantConst info = deviceInfoDocument["result"];
+  if (!info.is<JsonObjectConst>())
+    info = deviceInfoDocument.as<JsonVariantConst>();
+  if (!info["auth_en"].is<bool>())
+    return BackupErrorCode::CompatibilityUnknown;
+  if (info["auth_en"].as<bool>())
+    return BackupErrorCode::AuthenticationRequired;
+  if (!info["app"].is<const char*>()) return BackupErrorCode::CompatibilityUnknown;
+  const char* reportedApp = info["app"].as<const char*>();
+  if (!reportedApp[0] || strlen(reportedApp) > 64)
+    return BackupErrorCode::CompatibilityUnknown;
+  appName = reportedApp;
+
+  remaining = remainingTimeout();
+  if (remaining == 0) return BackupErrorCode::DeviceUnreachable;
+  error = postRpc(device,
+    makeRpcRequest(nextRequestId(nextRequestId_), "Shelly.ListMethods"),
+    remaining, response);
+  if (error != BackupErrorCode::None) return error;
+  bool available = false;
+  if (!restoreMethodsAvailable(response.c_str(), response.size(), available))
+    return BackupErrorCode::CompatibilityUnknown;
+  return available ? BackupErrorCode::None : BackupErrorCode::MethodUnavailable;
 }
 
 BackupErrorCode ShellyBackupHttpTransport::createBackup(
@@ -324,6 +430,36 @@ BackupErrorCode ShellyBackupHttpTransport::downloadChunk(
     parseBackupDownloadChunk(response.c_str(), response.size());
   if (parsed.errorCode == BackupErrorCode::None) chunk = parsed.chunk;
   return parsed.errorCode;
+}
+
+BackupErrorCode ShellyBackupHttpTransport::uploadRestoreChunk(
+    const Device& device, uint64_t offset, const uint8_t* bytes,
+    size_t length, bool finalChunk, BackupRestoreManifest* manifest,
+    uint32_t timeoutMs) {
+  if (!bytes || length == 0 || length > MAX_BACKUP_CHUNK_BYTES ||
+      (finalChunk && !manifest) || (!finalChunk && manifest)) {
+    return BackupErrorCode::TransferLimitExceeded;
+  }
+  std::string response;
+  const std::string request = makeUploadBackupRpcRequest(
+    nextRequestId(nextRequestId_), offset, bytes, length, finalChunk);
+  if (request.empty()) return BackupErrorCode::Internal;
+  const BackupErrorCode error = postRpc(device, request, timeoutMs, response);
+  if (error != BackupErrorCode::None) return error;
+  return parseBackupUploadResponse(response.c_str(), response.size(),
+                                   finalChunk, manifest);
+}
+
+BackupErrorCode ShellyBackupHttpTransport::restoreBackup(
+    const Device& device, const std::string& key, uint32_t timeoutMs) {
+  std::string response;
+  std::string payload =
+    makeRestoreBackupRpcRequest(nextRequestId(nextRequestId_), key);
+  const BackupErrorCode error =
+    postRpc(device, payload, timeoutMs, response, true);
+  std::fill(payload.begin(), payload.end(), '\0');
+  if (error != BackupErrorCode::None) return error;
+  return parseBackupRestoreResponse(response.c_str(), response.size());
 }
 
 }  // namespace sfm

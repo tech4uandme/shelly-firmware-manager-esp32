@@ -16,7 +16,7 @@ int base64Value(char value) {
 }
 
 BackupErrorCode rpcErrorCode(JsonVariantConst error, BackupErrorCode fallback) {
-  if (!error.is<JsonObject>()) return fallback;
+  if (!error.is<JsonObjectConst>()) return fallback;
   const int code = error["code"] | 0;
   if (code == 401 || code == 403) return BackupErrorCode::AuthenticationRequired;
   if (code == -32601 || code == 404) return BackupErrorCode::MethodUnavailable;
@@ -91,7 +91,7 @@ BackupRpcChunkResult parseBackupDownloadChunk(const char* json, size_t length) {
     return parsed;
   }
   JsonVariantConst result = document["result"];
-  if (!result.is<JsonObject>() || !result["data"].is<const char*>() ||
+  if (!result.is<JsonObjectConst>() || !result["data"].is<const char*>() ||
       !result["left"].is<uint64_t>()) {
     parsed.errorCode = BackupErrorCode::IncompleteTransfer;
     return parsed;
@@ -122,9 +122,57 @@ BackupErrorCode parseBackupCreateResponse(const char* json, size_t length) {
   if (!document["error"].isUnbound())
     return rpcErrorCode(document["error"], BackupErrorCode::CreateFailed);
   const JsonVariantConst result = document["result"];
-  return result.is<JsonObject>() && result["restart_required"].is<bool>() &&
+  return result.is<JsonObjectConst>() && result["restart_required"].is<bool>() &&
          result["restart_required"].as<bool>()
     ? BackupErrorCode::None : BackupErrorCode::CreateFailed;
+}
+
+BackupErrorCode parseBackupUploadResponse(
+    const char* json, size_t length, bool finalChunk,
+    BackupRestoreManifest* manifest) {
+  JsonDocument document;
+  if (!parseJsonObject(json, length, document))
+    return BackupErrorCode::IntegrityCheckFailed;
+  if (!document["error"].isUnbound())
+    return rpcErrorCode(document["error"], BackupErrorCode::IntegrityCheckFailed);
+  if (!finalChunk) return BackupErrorCode::None;
+  if (document["result"].isUnbound())
+    return BackupErrorCode::IntegrityCheckFailed;
+  const JsonVariantConst result = document["result"];
+  if (!result.is<JsonObjectConst>())
+    return BackupErrorCode::IntegrityCheckFailed;
+
+  const JsonVariantConst archived = result["manifest"];
+  if (!manifest || !archived.is<JsonObjectConst>() ||
+      !archived["model"].is<const char*>() ||
+      !archived["app_name"].is<const char*>() ||
+      !archived["fw_ver"].is<const char*>() ||
+      !archived["encrypt"].is<bool>()) {
+    return BackupErrorCode::IntegrityCheckFailed;
+  }
+  const char* model = archived["model"].as<const char*>();
+  const char* appName = archived["app_name"].as<const char*>();
+  const char* firmwareVersion = archived["fw_ver"].as<const char*>();
+  if (!model[0] || strlen(model) > 64 || !appName[0] ||
+      strlen(appName) > 64 || !firmwareVersion[0] ||
+      strlen(firmwareVersion) > 64) {
+    return BackupErrorCode::IntegrityCheckFailed;
+  }
+  manifest->model = model;
+  manifest->appName = appName;
+  manifest->firmwareVersion = firmwareVersion;
+  manifest->encrypted = archived["encrypt"].as<bool>();
+  return BackupErrorCode::None;
+}
+
+BackupErrorCode parseBackupRestoreResponse(const char* json, size_t length) {
+  JsonDocument document;
+  if (!parseJsonObject(json, length, document))
+    return BackupErrorCode::DownloadFailed;
+  if (!document["error"].isUnbound())
+    return rpcErrorCode(document["error"], BackupErrorCode::DownloadFailed);
+  return !document["result"].isUnbound()
+    ? BackupErrorCode::None : BackupErrorCode::DownloadFailed;
 }
 
 BackupErrorCode classifyBackupHttpFailure(int statusCode) {
@@ -164,6 +212,48 @@ std::string makeRestartRpcRequest(uint32_t requestId) {
   JsonDocument document;
   document["id"] = requestId;
   document["method"] = "Shelly.Reboot";
+  std::string request;
+  serializeJson(document, request);
+  return request;
+}
+
+std::string makeUploadBackupRpcRequest(uint32_t requestId, uint64_t offset,
+                                       const uint8_t* bytes, size_t length,
+                                       bool finalChunk) {
+  static const char digits[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  if (!bytes || length == 0) return std::string();
+  std::string encoded;
+  encoded.reserve(((length + 2) / 3) * 4);
+  for (size_t index = 0; index < length; index += 3) {
+    const size_t remaining = length - index;
+    const uint32_t value =
+      (static_cast<uint32_t>(bytes[index]) << 16) |
+      (remaining > 1 ? static_cast<uint32_t>(bytes[index + 1]) << 8 : 0) |
+      (remaining > 2 ? static_cast<uint32_t>(bytes[index + 2]) : 0);
+    encoded.push_back(digits[(value >> 18) & 0x3f]);
+    encoded.push_back(digits[(value >> 12) & 0x3f]);
+    encoded.push_back(remaining > 1 ? digits[(value >> 6) & 0x3f] : '=');
+    encoded.push_back(remaining > 2 ? digits[value & 0x3f] : '=');
+  }
+
+  JsonDocument document;
+  document["id"] = requestId;
+  document["method"] = "Sys.UploadBackup";
+  document["params"]["offset"] = offset;
+  document["params"]["data"] = encoded;
+  if (finalChunk) document["params"]["final"] = true;
+  std::string request;
+  serializeJson(document, request);
+  return request;
+}
+
+std::string makeRestoreBackupRpcRequest(uint32_t requestId,
+                                        const std::string& key) {
+  JsonDocument document;
+  document["id"] = requestId;
+  document["method"] = "Sys.RestoreBackup";
+  if (!key.empty()) document["params"]["key"] = key;
   std::string request;
   serializeJson(document, request);
   return request;

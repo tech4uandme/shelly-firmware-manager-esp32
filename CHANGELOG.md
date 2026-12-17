@@ -2,6 +2,27 @@
 
 Notable changes are recorded here.
 
+## Unreleased
+
+- Name configuration backup ZIP downloads from the device label and model,
+  allow an optional user-edited filename, and persist the safe normalized name
+  with each backup history job.
+- Show the ZIP filename in configuration backup history and remove manager
+  uptime details from the history display.
+- Add an authenticated, same-origin restore endpoint that streams bounded ZIP
+  chunks to a selected Gen2+ device using the documented `Sys.UploadBackup`
+  and `Sys.RestoreBackup` RPCs. The server requires matching model,
+  application, and firmware metadata from the device manifest and an explicit
+  restore confirmation. Firmware updates, backups, and OTA remain locked for
+  up to two minutes after the restore request while the device reboots.
+  Hardware verification is still required.
+- Add a restore form to Configuration Backups with a local ZIP picker, a live
+  restore-interface check for the selected target, upload progress, and cancel
+  handling. The UI warns about configuration replacement, restart, possible
+  disconnection, the 1 MiB limit, and the still-pending hardware verification.
+- Keep backup capability errors visible in a dismissible viewport alert, even
+  when the dashboard status line is off screen.
+
 ## 2.0.0
 
 - Add pinned CI for native Unity tests, ESP32 builds, repository secret

@@ -1,6 +1,64 @@
 #include "backup_model.h"
 
 namespace sfm {
+namespace {
+
+bool hasZipSuffix(const std::string& value) {
+  if (value.size() < 4) return false;
+  const size_t suffix = value.size() - 4;
+  return value[suffix] == '.' &&
+    (value[suffix + 1] == 'z' || value[suffix + 1] == 'Z') &&
+    (value[suffix + 2] == 'i' || value[suffix + 2] == 'I') &&
+    (value[suffix + 3] == 'p' || value[suffix + 3] == 'P');
+}
+
+bool isPortableFileNameCharacter(char value) {
+  return (value >= 'a' && value <= 'z') ||
+    (value >= 'A' && value <= 'Z') ||
+    (value >= '0' && value <= '9') ||
+    value == '.' || value == '_' || value == '-';
+}
+
+bool isWhitespace(char value) {
+  return value == ' ' || value == '\t' || value == '\r' || value == '\n';
+}
+
+std::string sanitizeFileNameStem(const std::string& value, size_t maxLength) {
+  std::string stem;
+  stem.reserve(value.size() < maxLength ? value.size() : maxLength);
+  bool previousSeparator = false;
+  for (unsigned char character : value) {
+    const char safe = isPortableFileNameCharacter(
+      static_cast<char>(character))
+        ? static_cast<char>(character) : '-';
+    if (safe == '-') {
+      if (previousSeparator) continue;
+      previousSeparator = true;
+    } else {
+      previousSeparator = false;
+    }
+    stem.push_back(safe);
+  }
+  while (!stem.empty() && (stem.front() == '.' || stem.front() == '-'))
+    stem.erase(stem.begin());
+  while (!stem.empty() && (stem.back() == '.' || stem.back() == '-'))
+    stem.pop_back();
+  if (stem.size() > maxLength) stem.resize(maxLength);
+  while (!stem.empty() && (stem.back() == '.' || stem.back() == '-'))
+    stem.pop_back();
+  return stem;
+}
+
+std::string fallbackBackupFileName(const std::string& stableDeviceId,
+                                   uint32_t backupId) {
+  const std::string tail = "-backup-" + std::to_string(backupId) + ".zip";
+  const size_t deviceLength = MAX_BACKUP_FILENAME_LENGTH - 7 - tail.size();
+  std::string device = sanitizeFileNameStem(stableDeviceId, deviceLength);
+  if (device.empty()) device = "device";
+  return "shelly-" + device + tail;
+}
+
+}  // namespace
 
 const char* backupStateName(BackupState state) {
   switch (state) {
@@ -197,6 +255,46 @@ bool isValidBackupJobLink(const BackupJob& job) {
   if (job.trigger == BackupTrigger::Manual) return job.updateJobId == 0;
   if (job.trigger == BackupTrigger::BeforeUpdate) return job.updateJobId != 0;
   return false;
+}
+
+std::string normalizeBackupFileName(const std::string& requested,
+                                    const std::string& stableDeviceId,
+                                    uint32_t backupId) {
+  std::string base = requested;
+  while (!base.empty() && isWhitespace(base.front())) base.erase(base.begin());
+  while (!base.empty() && isWhitespace(base.back())) base.pop_back();
+  while (hasZipSuffix(base)) base.resize(base.size() - 4);
+  std::string stem = sanitizeFileNameStem(
+    base, MAX_BACKUP_FILENAME_LENGTH - 4);
+  while (hasZipSuffix(stem)) stem.resize(stem.size() - 4);
+  while (!stem.empty() && (stem.back() == '.' || stem.back() == '-'))
+    stem.pop_back();
+  if (stem.empty())
+    return fallbackBackupFileName(stableDeviceId, backupId);
+
+  if (stem.size() > MAX_BACKUP_FILENAME_LENGTH - 4)
+    stem.resize(MAX_BACKUP_FILENAME_LENGTH - 4);
+  while (!stem.empty() && (stem.back() == '.' || stem.back() == '-'))
+    stem.pop_back();
+  if (stem.empty())
+    return fallbackBackupFileName(stableDeviceId, backupId);
+  return stem + ".zip";
+}
+
+bool isValidBackupFileName(const std::string& fileName) {
+  if (fileName.size() < 5 ||
+      fileName.size() > MAX_BACKUP_FILENAME_LENGTH ||
+      fileName.compare(fileName.size() - 4, 4, ".zip") != 0 ||
+      hasZipSuffix(fileName.substr(0, fileName.size() - 4)) ||
+      fileName.front() == '.' || fileName.front() == '-' ||
+      fileName[fileName.size() - 5] == '.' ||
+      fileName[fileName.size() - 5] == '-') {
+    return false;
+  }
+  for (char character : fileName) {
+    if (!isPortableFileNameCharacter(character)) return false;
+  }
+  return true;
 }
 
 bool isActiveBackupState(BackupState state) {

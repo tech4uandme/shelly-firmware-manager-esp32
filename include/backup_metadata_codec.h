@@ -10,7 +10,7 @@
 
 namespace sfm {
 
-static constexpr uint8_t BACKUP_METADATA_SCHEMA_VERSION = 1;
+static constexpr uint8_t BACKUP_METADATA_SCHEMA_VERSION = 2;
 
 enum class BackupMetadataCodecError : uint8_t {
   None,

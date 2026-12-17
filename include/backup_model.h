@@ -9,6 +9,7 @@
 namespace sfm {
 
 static constexpr size_t MAX_BACKUP_HISTORY = 20;
+static constexpr size_t MAX_BACKUP_FILENAME_LENGTH = 96;
 
 enum class BackupState : uint8_t {
   Creating,
@@ -115,6 +116,7 @@ struct BackupJob {
   uint32_t id = 0;
   std::string deviceId;
   std::string deviceLabel;
+  std::string fileName;
   std::string model;
   std::string firmwareVersion;
   Generation generation = Generation::Auto;
@@ -146,6 +148,10 @@ BackupCapabilityResult evaluateBackupCapability(const BackupCapabilityInput& inp
 // still performed by the transport inspection before a backup starts.
 BackupCapabilityResult evaluateBackupDeviceType(const BackupCapabilityInput& input);
 bool isValidBackupJobLink(const BackupJob& job);
+std::string normalizeBackupFileName(const std::string& requested,
+                                   const std::string& stableDeviceId,
+                                   uint32_t backupId);
+bool isValidBackupFileName(const std::string& fileName);
 bool isActiveBackupState(BackupState state);
 bool canTransitionBackup(BackupState from, BackupState to);
 bool transitionBackup(BackupJob& job, BackupState to, BackupErrorCode errorCode,

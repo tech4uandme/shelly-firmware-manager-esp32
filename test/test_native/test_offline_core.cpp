@@ -1,10 +1,70 @@
 #include <unity.h>
 
+#include <ArduinoJson.h>
+#include <cstring>
+#include <vector>
+
+#include "backup_metadata_codec.h"
+#include "backup_model.h"
+#include "backup_restore_service.h"
+#include "backup_transport.h"
 #include "blu_ota_decision.h"
 #include "bthome_decoder.h"
 #include "firmware_check_schedule.h"
 
 using namespace sfm;
+
+class MockBackupRestoreTransport : public BackupRestoreTransport {
+ public:
+  MockBackupRestoreTransport() {
+    responseManifest.model = "SNSN-10138";
+    responseManifest.appName = "Plus1PM";
+    responseManifest.firmwareVersion = "1.2.3";
+    responseManifest.encrypted = false;
+  }
+
+  struct UploadedChunk {
+    uint64_t offset;
+    std::vector<uint8_t> bytes;
+    bool finalChunk;
+  };
+
+  BackupErrorCode inspectRestoreTarget(const Device&, std::string& appName,
+                                       uint32_t) override {
+    ++inspectCalls;
+    appName = "Plus1PM";
+    return inspectError;
+  }
+
+  BackupErrorCode uploadRestoreChunk(
+      const Device&, uint64_t offset, const uint8_t* bytes, size_t length,
+      bool finalChunk, BackupRestoreManifest* manifest,
+      uint32_t) override {
+    UploadedChunk chunk;
+    chunk.offset = offset;
+    chunk.bytes.assign(bytes, bytes + length);
+    chunk.finalChunk = finalChunk;
+    chunks.push_back(chunk);
+    if (finalChunk && manifest) *manifest = responseManifest;
+    return uploadError;
+  }
+
+  BackupErrorCode restoreBackup(const Device&, const std::string& key,
+                                uint32_t) override {
+    ++restoreCalls;
+    restoreKey = key;
+    return restoreError;
+  }
+
+  BackupErrorCode inspectError = BackupErrorCode::None;
+  BackupErrorCode uploadError = BackupErrorCode::None;
+  BackupErrorCode restoreError = BackupErrorCode::None;
+  BackupRestoreManifest responseManifest;
+  std::vector<UploadedChunk> chunks;
+  std::string restoreKey;
+  uint32_t inspectCalls = 0;
+  uint32_t restoreCalls = 0;
+};
 
 void test_bthome_decoder_works_without_network_or_license_state() {
   const uint8_t packet[] = {0x40, 0x01, 100, 0x02, 0x10, 0x27};
@@ -53,6 +113,223 @@ void test_bluetooth_model_decisions_are_local() {
   TEST_ASSERT_EQUAL(BluOtaDecisionStatus::ResearchRequired, unknown.status);
 }
 
+void test_backup_filename_is_portable_bounded_and_has_one_zip_suffix() {
+  const std::string normalized = normalizeBackupFileName(
+    "Ráw/Name:\"\\..ZIP.zip", "device/42", 7);
+  TEST_ASSERT_EQUAL_STRING("R-w-Name.zip", normalized.c_str());
+  TEST_ASSERT_TRUE(isValidBackupFileName(normalized));
+
+  const std::string fallback = normalizeBackupFileName("", "device/42", 7);
+  TEST_ASSERT_EQUAL_STRING("shelly-device-42-backup-7.zip", fallback.c_str());
+  TEST_ASSERT_TRUE(isValidBackupFileName(fallback));
+  TEST_ASSERT_EQUAL_STRING(fallback.c_str(),
+    normalizeBackupFileName(".ZIP ", "device/42", 7).c_str());
+
+  const std::string longName = normalizeBackupFileName(
+    std::string(200, 'a'), "device/42", 7);
+  TEST_ASSERT_EQUAL_UINT(MAX_BACKUP_FILENAME_LENGTH, longName.size());
+  TEST_ASSERT_TRUE(isValidBackupFileName(longName));
+  TEST_ASSERT_FALSE(isValidBackupFileName("unsafe\"name.zip"));
+  TEST_ASSERT_FALSE(isValidBackupFileName("name.zip.zip"));
+}
+
+void test_backup_metadata_v1_migrates_with_safe_filename_fallback() {
+  const char json[] =
+    "{\"schemaVersion\":1,\"nextId\":8,\"jobs\":[{"
+    "\"id\":7,\"deviceId\":\"device/42\",\"deviceLabel\":\"Shelly\","
+    "\"model\":\"Plus 1\",\"firmwareVersion\":\"1.0\","
+    "\"generation\":\"gen2+\",\"trigger\":\"manual\","
+    "\"updateJobId\":0,\"state\":\"failed\","
+    "\"errorCode\":\"manager_restarted\","
+    "\"timestampKind\":\"uptime_milliseconds\",\"timestampValue\":123,"
+    "\"updatedUptimeMs\":123,\"sizeBytes\":0,\"checksumSha256\":\"\"}]}";
+  std::vector<BackupJob> jobs;
+  uint32_t nextId = 0;
+  BackupMetadataCodecError error = BackupMetadataCodecError::None;
+  bool migrated = false;
+
+  TEST_ASSERT_TRUE(decodeBackupJobs(json, strlen(json), jobs, nextId, error,
+                                    &migrated));
+  TEST_ASSERT_TRUE(error == BackupMetadataCodecError::None);
+  TEST_ASSERT_TRUE(migrated);
+  TEST_ASSERT_EQUAL_UINT32(8, nextId);
+  TEST_ASSERT_EQUAL_UINT(1, jobs.size());
+  TEST_ASSERT_EQUAL_STRING("shelly-device-42-backup-7.zip",
+                           jobs[0].fileName.c_str());
+
+  std::string missingV2Filename(json);
+  const size_t versionField = missingV2Filename.find("\"schemaVersion\":1");
+  TEST_ASSERT_TRUE(versionField != std::string::npos);
+  missingV2Filename.replace(versionField,
+    sizeof("\"schemaVersion\":1") - 1, "\"schemaVersion\":2");
+  TEST_ASSERT_FALSE(decodeBackupJobs(missingV2Filename.c_str(),
+    missingV2Filename.size(), jobs, nextId, error));
+  TEST_ASSERT_TRUE(error == BackupMetadataCodecError::InvalidDocument);
+}
+
+void test_backup_metadata_v2_persists_filename() {
+  BackupJob job;
+  job.id = 7;
+  job.deviceId = "device-42";
+  job.fileName = "kitchen-plus-1-backup.zip";
+  job.model = "Plus 1";
+  job.firmwareVersion = "1.0";
+  job.generation = Generation::Gen2Plus;
+  job.state = BackupState::Failed;
+  job.errorCode = BackupErrorCode::ManagerRestarted;
+  std::vector<BackupJob> source(1, job);
+  JsonDocument document;
+  TEST_ASSERT_TRUE(encodeBackupJobs(source, 8, document));
+
+  std::vector<char> encoded(measureJson(document) + 1);
+  const size_t length = serializeJson(document, encoded.data(), encoded.size());
+  std::vector<BackupJob> decoded;
+  uint32_t nextId = 0;
+  BackupMetadataCodecError error = BackupMetadataCodecError::None;
+  bool migrated = true;
+
+  TEST_ASSERT_TRUE(decodeBackupJobs(encoded.data(), length, decoded, nextId,
+                                    error, &migrated));
+  TEST_ASSERT_FALSE(migrated);
+  TEST_ASSERT_EQUAL_UINT(1, decoded.size());
+  TEST_ASSERT_EQUAL_STRING(job.fileName.c_str(), decoded[0].fileName.c_str());
+}
+
+void test_backup_restore_upload_protocol_encodes_and_marks_final_chunk() {
+  const uint8_t bytes[] = {0x50, 0x4b, 0x03, 0x04, 0xff};
+  const std::string request = makeUploadBackupRpcRequest(
+    9, 1024, bytes, sizeof(bytes), true);
+  JsonDocument document;
+  TEST_ASSERT_FALSE(deserializeJson(document, request));
+  TEST_ASSERT_EQUAL_STRING("Sys.UploadBackup",
+                           document["method"].as<const char*>());
+  TEST_ASSERT_EQUAL_UINT64(1024, document["params"]["offset"].as<uint64_t>());
+  TEST_ASSERT_EQUAL_STRING("UEsDBP8=",
+                           document["params"]["data"].as<const char*>());
+  TEST_ASSERT_TRUE(document["params"]["final"].as<bool>());
+}
+
+void test_backup_restore_manifest_is_required_and_bounded() {
+  const char uploadAck[] = "{\"id\":1,\"result\":null}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    parseBackupUploadResponse(uploadAck, strlen(uploadAck), false, nullptr));
+  TEST_ASSERT_EQUAL(BackupErrorCode::IntegrityCheckFailed,
+    parseBackupUploadResponse("{\"id\":1}", 8, false, nullptr));
+
+  const char valid[] =
+    "{\"id\":1,\"result\":{\"manifest\":{\"model\":\"SNSN-10138\","
+    "\"app_name\":\"Plus1PM\",\"fw_ver\":\"1.2.3\","
+    "\"encrypt\":true}}}";
+  BackupRestoreManifest manifest;
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    parseBackupUploadResponse(valid, strlen(valid), true, &manifest));
+  TEST_ASSERT_EQUAL_STRING("SNSN-10138", manifest.model.c_str());
+  TEST_ASSERT_EQUAL_STRING("Plus1PM", manifest.appName.c_str());
+  TEST_ASSERT_EQUAL_STRING("1.2.3", manifest.firmwareVersion.c_str());
+  TEST_ASSERT_TRUE(manifest.encrypted);
+
+  const char malformed[] =
+    "{\"id\":1,\"result\":{\"manifest\":{\"model\":\"SNSN-10138\","
+    "\"app_name\":\"Plus1PM\",\"encrypt\":false}}}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::IntegrityCheckFailed,
+    parseBackupUploadResponse(malformed, strlen(malformed), true, &manifest));
+  const char rpcError[] =
+    "{\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Unavailable\"}}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::MethodUnavailable,
+    parseBackupUploadResponse(rpcError, strlen(rpcError), true, &manifest));
+}
+
+void test_backup_restore_acknowledges_rpc_result_even_when_null() {
+  const char response[] = "{\"id\":1,\"result\":null}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    parseBackupRestoreResponse(response, strlen(response)));
+  TEST_ASSERT_EQUAL(BackupErrorCode::DownloadFailed,
+    parseBackupRestoreResponse("{\"id\":1}", 8));
+}
+
+void test_backup_restore_requests_never_require_or_log_a_key() {
+  const std::string withoutKey = makeRestoreBackupRpcRequest(4, "");
+  JsonDocument noKeyDocument;
+  TEST_ASSERT_FALSE(deserializeJson(noKeyDocument, withoutKey));
+  TEST_ASSERT_EQUAL_STRING("Sys.RestoreBackup",
+                           noKeyDocument["method"].as<const char*>());
+  TEST_ASSERT_TRUE(noKeyDocument["params"].isUnbound());
+
+  const std::string withKey = makeRestoreBackupRpcRequest(5, "safe-key");
+  JsonDocument keyDocument;
+  TEST_ASSERT_FALSE(deserializeJson(keyDocument, withKey));
+  TEST_ASSERT_EQUAL_STRING("safe-key",
+                           keyDocument["params"]["key"].as<const char*>());
+}
+
+void test_backup_restore_service_streams_in_order_and_checks_manifest() {
+  MockBackupRestoreTransport transport;
+  BackupRestoreService service(transport);
+  Device device;
+  device.stableId = "shelly-1";
+  device.generation = Generation::Gen2Plus;
+  device.model = "SNSN-10138";
+  device.firmware = "1.2.3";
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.begin(device, "", 1000));
+
+  std::vector<uint8_t> archive(MAX_BACKUP_CHUNK_BYTES + 1, 0x2a);
+  archive[0] = 'P';
+  archive[1] = 'K';
+  archive[2] = 0x03;
+  archive[3] = 0x04;
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.append(archive.data(), archive.size(), 1000));
+  TEST_ASSERT_EQUAL_UINT64(archive.size(), service.receivedBytes());
+  TEST_ASSERT_EQUAL_UINT(1, transport.chunks.size());
+  TEST_ASSERT_EQUAL_UINT64(0, transport.chunks[0].offset);
+  TEST_ASSERT_FALSE(transport.chunks[0].finalChunk);
+  TEST_ASSERT_EQUAL(BackupErrorCode::None, service.finish(1000));
+  TEST_ASSERT_EQUAL_UINT(2, transport.chunks.size());
+  TEST_ASSERT_EQUAL_UINT64(MAX_BACKUP_CHUNK_BYTES,
+                           transport.chunks[1].offset);
+  TEST_ASSERT_TRUE(transport.chunks[1].finalChunk);
+  TEST_ASSERT_EQUAL_UINT32(1, transport.restoreCalls);
+
+  service.reset();
+  transport.chunks.clear();
+  transport.restoreCalls = 0;
+  transport.responseManifest.model = "different-model";
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.begin(device, "", 1000));
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.append(archive.data(), archive.size(), 1000));
+  TEST_ASSERT_EQUAL(BackupErrorCode::CompatibilityUnknown,
+                   service.finish(1000));
+  TEST_ASSERT_EQUAL_UINT32(0, transport.restoreCalls);
+}
+
+void test_backup_restore_service_requires_key_and_enforces_size_limit() {
+  MockBackupRestoreTransport transport;
+  BackupRestoreService service(transport);
+  Device device;
+  device.stableId = "shelly-1";
+  device.generation = Generation::Gen2Plus;
+  device.model = "SNSN-10138";
+  device.firmware = "1.2.3";
+  transport.responseManifest.encrypted = true;
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.begin(device, "", 1000));
+  const uint8_t archive[] = {'P', 'K', 0x03, 0x04, 0x01};
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.append(archive, sizeof(archive), 1000));
+  TEST_ASSERT_EQUAL(BackupErrorCode::AuthenticationRequired,
+                   service.finish(1000));
+  TEST_ASSERT_EQUAL_UINT32(0, transport.restoreCalls);
+
+  service.reset();
+  std::vector<uint8_t> tooLarge(MAX_BACKUP_RESTORE_ARCHIVE_BYTES + 1, 0);
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    service.begin(device, "decryption-key", 1000));
+  TEST_ASSERT_EQUAL(BackupErrorCode::TransferLimitExceeded,
+    service.append(tooLarge.data(), tooLarge.size(), 1000));
+}
+
 void setUp() {}
 void tearDown() {}
 
@@ -62,5 +339,14 @@ int main() {
   RUN_TEST(test_bthome_decoder_rejects_malformed_and_encrypted_packets);
   RUN_TEST(test_firmware_schedule_has_no_external_service_dependency);
   RUN_TEST(test_bluetooth_model_decisions_are_local);
+  RUN_TEST(test_backup_filename_is_portable_bounded_and_has_one_zip_suffix);
+  RUN_TEST(test_backup_metadata_v1_migrates_with_safe_filename_fallback);
+  RUN_TEST(test_backup_metadata_v2_persists_filename);
+  RUN_TEST(test_backup_restore_upload_protocol_encodes_and_marks_final_chunk);
+  RUN_TEST(test_backup_restore_manifest_is_required_and_bounded);
+  RUN_TEST(test_backup_restore_acknowledges_rpc_result_even_when_null);
+  RUN_TEST(test_backup_restore_requests_never_require_or_log_a_key);
+  RUN_TEST(test_backup_restore_service_streams_in_order_and_checks_manifest);
+  RUN_TEST(test_backup_restore_service_requires_key_and_enforces_size_limit);
   return UNITY_END();
 }

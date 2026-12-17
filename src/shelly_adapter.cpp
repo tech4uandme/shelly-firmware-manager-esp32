@@ -57,7 +57,7 @@ bool parseJsonObject(const char* payload, JsonDocument& doc, AdapterResult& resu
 
 JsonVariantConst rpcResult(JsonDocument& doc) {
   JsonVariantConst result = doc["result"];
-  return result.is<JsonObject>() ? result : doc.as<JsonVariantConst>();
+  return result.is<JsonObjectConst>() ? result : doc.as<JsonVariantConst>();
 }
 
 }  // namespace
@@ -118,17 +118,25 @@ AdapterResult parseGen2DeviceInfo(const char* payload) {
   AdapterResult parsed;
   JsonDocument doc;
   if (!parseJsonObject(payload, doc, parsed)) return parsed;
-  JsonObjectConst info = doc.as<JsonObjectConst>();
-  const JsonVariantConst result = doc["result"];
-  if (result.is<JsonObject>()) info = result.as<JsonObjectConst>();
-  if (!readString(info["id"], parsed.device.stableId) ||
-      !readString(info["model"], parsed.device.model) ||
-      !readString(info["ver"], parsed.device.firmware)) {
+  const JsonVariantConst info = rpcResult(doc);
+  if (!readString(info["id"], parsed.device.stableId)) {
     parsed.error = DeviceError::MissingFields;
+    parsed.errorDetail = "id is missing, empty, or invalid";
+    return parsed;
+  }
+  if (!readString(info["model"], parsed.device.model)) {
+    parsed.error = DeviceError::MissingFields;
+    parsed.errorDetail = "model is missing, empty, or invalid";
+    return parsed;
+  }
+  if (!readString(info["ver"], parsed.device.firmware)) {
+    parsed.error = DeviceError::MissingFields;
+    parsed.errorDetail = "ver is missing, empty, or invalid";
     return parsed;
   }
   if (!readOptionalString(info["mac"], parsed.device.mac, 32)) {
     parsed.error = DeviceError::MissingFields;
+    parsed.errorDetail = "mac is invalid";
     return parsed;
   }
   parsed.device.generation = Generation::Gen2Plus;

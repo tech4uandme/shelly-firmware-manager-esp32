@@ -9,6 +9,8 @@ static constexpr size_t MAX_DEVICE_ID_LENGTH = 64;
 static constexpr size_t MAX_DEVICE_LABEL_LENGTH = 96;
 static constexpr size_t MAX_MODEL_LENGTH = 64;
 static constexpr size_t MAX_FIRMWARE_LENGTH = 64;
+static constexpr size_t MAX_BACKUP_FILENAME_FIELD_LENGTH =
+  MAX_BACKUP_FILENAME_LENGTH;
 static constexpr size_t SHA256_HEX_LENGTH = 64;
 
 bool readString(JsonVariantConst value, std::string& output, size_t maxLength,
@@ -54,6 +56,7 @@ bool validJob(const BackupJob& job) {
   if (!job.id || job.deviceId.empty() ||
       job.deviceId.size() > MAX_DEVICE_ID_LENGTH ||
       job.deviceLabel.size() > MAX_DEVICE_LABEL_LENGTH ||
+      !isValidBackupFileName(job.fileName) ||
       job.model.size() > MAX_MODEL_LENGTH ||
       job.firmwareVersion.size() > MAX_FIRMWARE_LENGTH ||
       (job.generation != Generation::Auto &&
@@ -100,7 +103,7 @@ bool validJob(const BackupJob& job) {
 
 bool readJob(JsonVariantConst item, uint8_t schemaVersion, BackupJob& job) {
   static const char* const fields[] = {
-    "id", "deviceId", "deviceLabel", "model", "firmwareVersion",
+    "id", "deviceId", "deviceLabel", "fileName", "model", "firmwareVersion",
     "generation", "trigger", "updateJobId", "state", "errorCode",
     "timestampKind", "timestampValue", "updatedUptimeMs", "sizeBytes",
     "checksumSha256"
@@ -123,6 +126,7 @@ bool readJob(JsonVariantConst item, uint8_t schemaVersion, BackupJob& job) {
     for (const char* field : requiredV1Fields) {
       if (object[field].isUnbound()) return false;
     }
+    if (schemaVersion >= 2 && object["fileName"].isUnbound()) return false;
   }
   if (!readString(item["deviceId"], job.deviceId, MAX_DEVICE_ID_LENGTH, true) ||
       !readString(item["deviceLabel"], job.deviceLabel,
@@ -130,6 +134,11 @@ bool readJob(JsonVariantConst item, uint8_t schemaVersion, BackupJob& job) {
       !readString(item["model"], job.model, MAX_MODEL_LENGTH) ||
       !readString(item["firmwareVersion"], job.firmwareVersion,
                   MAX_FIRMWARE_LENGTH)) {
+    return false;
+  }
+  if (!readString(item["fileName"], job.fileName,
+                  MAX_BACKUP_FILENAME_FIELD_LENGTH,
+                  schemaVersion >= 2)) {
     return false;
   }
   job.id = item["id"].as<uint32_t>();
@@ -176,8 +185,13 @@ bool readJob(JsonVariantConst item, uint8_t schemaVersion, BackupJob& job) {
     job.sizeBytes = item["sizeBytes"].as<uint64_t>();
   }
   if (!readString(item["checksumSha256"], job.checksumSha256,
-                  SHA256_HEX_LENGTH) ||
-      !validJob(job)) {
+                  SHA256_HEX_LENGTH)) {
+    return false;
+  }
+  if (job.fileName.empty() && schemaVersion < 2) {
+    job.fileName = normalizeBackupFileName("", job.deviceId, job.id);
+  }
+  if (!validJob(job)) {
     return false;
   }
   return true;
@@ -292,6 +306,7 @@ bool encodeBackupJobs(const std::vector<BackupJob>& jobs, uint32_t nextId,
     item["id"] = job.id;
     item["deviceId"] = job.deviceId;
     item["deviceLabel"] = job.deviceLabel;
+    item["fileName"] = job.fileName;
     item["model"] = job.model;
     item["firmwareVersion"] = job.firmwareVersion;
     item["generation"] = generationName(job.generation);

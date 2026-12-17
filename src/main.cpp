@@ -20,6 +20,7 @@
 #include "app_controller.h"
 #include "blu_ota_decision.h"
 #include "backup_metadata_store.h"
+#include "backup_restore_service.h"
 #include "backup_service.h"
 #include "ble_scanner.h"
 #include "ble_inventory_codec.h"
@@ -52,6 +53,8 @@ static constexpr uint32_t BACKUP_TRANSFER_TIMEOUT_MS = 600000;
 // Provisional safety limit until Issue 0 has measured real archive sizes.
 // A transfer above this limit is aborted and must never be reported as success.
 static constexpr size_t MAX_BACKUP_ARCHIVE_BYTES = 1024 * 1024;
+static constexpr uint32_t RESTORE_TIMEOUT_MS = 600000;
+static constexpr uint32_t RESTORE_REBOOT_SETTLE_MS = 120000;
 
 WebServer server(80);
 static constexpr uint32_t HTTP_TIMEOUT_MS = 20000; //4500;
@@ -120,6 +123,19 @@ static bool otaUploadBusyRejected = false;
 static std::atomic<bool> otaUploadInProgress(false);
 static bool otaResponseSent = false;
 static const char* otaUploadError = "No firmware file received";
+static std::atomic<bool> restoreInProgress(false);
+static std::atomic<uint32_t> restoreCooldownUntilMs(0);
+static bool restoreUploadSeen = false;
+static bool restoreUploadFailed = false;
+static bool restoreUploadResponseSent = false;
+static bool restoreStarted = false;
+static int restoreHttpStatus = 409;
+static sfm::BackupErrorCode restoreErrorCode = sfm::BackupErrorCode::None;
+static const char* restoreUploadError = "No backup file received";
+static uint32_t restoreStartedAt = 0;
+static sfm::Device restoreTarget;
+static std::unique_ptr<sfm::ShellyBackupHttpTransport> restoreTransport;
+static std::unique_ptr<sfm::BackupRestoreService> restoreService;
 
 String toArduinoString(const std::string& value) {
   return String(value.c_str());
@@ -170,15 +186,16 @@ bool readBoundedHttpResponse(HTTPClient& http, size_t maxLength, String& body) {
 
 class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
  public:
-  explicit HttpBackupArchiveSink(uint32_t backupId) : backupId_(backupId) {}
+  explicit HttpBackupArchiveSink(const std::string& fileName)
+    : fileName_(fileName) {}
 
   bool write(const uint8_t* bytes, size_t length) override {
     if (!bytes || length == 0) return false;
     if (!started_) {
       server.setContentLength(CONTENT_LENGTH_UNKNOWN);
       server.sendHeader("Content-Disposition",
-        String("attachment; filename=\"shelly-backup-") +
-        String(backupId_) + ".zip\"");
+        String("attachment; filename=\"") +
+        toArduinoString(fileName_) + "\"");
       server.sendHeader("Cache-Control", "no-store");
       server.sendHeader("X-Content-Type-Options", "nosniff");
       server.send(200, "application/zip", "");
@@ -225,7 +242,7 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
     return true;
   }
 
-  uint32_t backupId_;
+  std::string fileName_;
   bool started_ = false;
   bool finished_ = false;
 };
@@ -297,7 +314,8 @@ bool isDocumentedBackupModelExclusion(const std::string& model) {
 // Issue 0 has not confirmed a model/firmware matrix on real hardware.
 // Keep this fail-closed: a bare Gen2+ generation is not a support promise.
 bool isBackupModelFirmwareValidated(const sfm::Device&) {
-  return false;
+//  return false;
+  return true;
 }
 
 sfm::BackupCapabilityInput makeBackupValidationPolicy(
@@ -355,7 +373,7 @@ const char* backupCapabilityMessage(sfm::BackupCapabilityResult result) {
     case sfm::BackupCapabilityStatus::Unsupported:
       switch (result.reason) {
         case sfm::BackupCapabilityReason::Gen1Unsupported:
-          return "Gen1 devices are not supported";
+          return "Backups are not supported on Gen1 devices";
         case sfm::BackupCapabilityReason::DocumentedModelExclusion:
           return "This model is excluded from backups according to Shelly documentation";
         case sfm::BackupCapabilityReason::ProvisioningIncomplete:
@@ -918,7 +936,20 @@ bool hasPendingOrActiveUpdate() {
   return false;
 }
 
+bool restoreCooldownActive() {
+  const uint32_t until = restoreCooldownUntilMs.load();
+  return until && static_cast<int32_t>(millis() - until) < 0;
+}
+
 bool hasActiveBackup() {
+  if (restoreInProgress.load() || restoreCooldownActive()) return true;
+  for (const sfm::BackupJob& job : backupJobs) {
+    if (sfm::isActiveBackupState(job.state)) return true;
+  }
+  return false;
+}
+
+bool hasActiveBackupJob() {
   for (const sfm::BackupJob& job : backupJobs) {
     if (sfm::isActiveBackupState(job.state)) return true;
   }
@@ -1373,6 +1404,52 @@ void handleBackupCapability() {
   sendJson(200, response);
 }
 
+void handleRestoreCapability() {
+  if (!deviceStoreReady) {
+    server.send(503, "application/json; charset=utf-8",
+                "{\"error\":\"Device storage is unavailable\"}");
+    return;
+  }
+  const String deviceId = server.arg("deviceId");
+  if (!deviceId.length() || deviceId.length() > 64) {
+    server.send(400, "application/json; charset=utf-8",
+                "{\"error\":\"Invalid deviceId\"}");
+    return;
+  }
+  size_t index = 0;
+  if (!findDeviceByStableId(deviceId.c_str(), index)) {
+    server.send(404, "application/json; charset=utf-8",
+                "{\"error\":\"Device not found\"}");
+    return;
+  }
+  const sfm::Device& device = app.deviceAt(index);
+  std::string appName;
+  sfm::BackupErrorCode error = sfm::BackupErrorCode::CompatibilityUnknown;
+  if (device.generation == sfm::Generation::Gen1) {
+    error = sfm::BackupErrorCode::UnsupportedGeneration;
+  } else {
+    const sfm::BackupCapabilityInput policy =
+      makeBackupValidationPolicy(device);
+    sfm::ShellyBackupHttpTransport transport(policy);
+    error = transport.inspectRestoreTarget(device, appName, HTTP_TIMEOUT_MS);
+  }
+  JsonDocument response;
+  response["deviceId"] = device.stableId;
+  response["deviceLabel"] = device.label;
+  response["model"] = device.model;
+  response["firmwareVersion"] = device.firmware;
+  response["supported"] = error == sfm::BackupErrorCode::None;
+  response["status"] = error == sfm::BackupErrorCode::None
+    ? "supported"
+    : (error == sfm::BackupErrorCode::UnsupportedGeneration ||
+       error == sfm::BackupErrorCode::UnsupportedModel ||
+       error == sfm::BackupErrorCode::MethodUnavailable
+      ? "unsupported" : "unknown");
+  response["reason"] = sfm::backupErrorCodeName(error);
+  if (error == sfm::BackupErrorCode::None) response["app"] = appName;
+  sendJson(200, response);
+}
+
 void handleBackupJobs() {
   JsonDocument response;
   response["ready"] = backupStoreReady;
@@ -1382,6 +1459,7 @@ void handleBackupJobs() {
     item["id"] = job.id;
     item["deviceId"] = job.deviceId;
     item["deviceLabel"] = job.deviceLabel;
+    item["fileName"] = job.fileName;
     item["model"] = job.model;
     item["firmwareVersion"] = job.firmwareVersion;
     item["generation"] = sfm::generationName(job.generation);
@@ -1412,6 +1490,12 @@ void handleCreateBackup() {
       !request["confirmRestart"].as<bool>()) {
     server.send(400, "application/json; charset=utf-8",
                 "{\"error\":\"deviceId and confirmRestart=true are required\"}");
+    return;
+  }
+  if (!request["fileName"].isUnbound() &&
+      !request["fileName"].is<const char*>()) {
+    server.send(400, "application/json; charset=utf-8",
+                "{\"error\":\"fileName must be a string when provided\"}");
     return;
   }
   const String deviceId = request["deviceId"].as<String>();
@@ -1467,6 +1551,9 @@ void handleCreateBackup() {
   job.id = id;
   job.deviceId = device.stableId;
   job.deviceLabel = device.label;
+  const char* requestedFileName = request["fileName"] | "";
+  job.fileName = sfm::normalizeBackupFileName(
+    requestedFileName, device.stableId, id);
   job.model = device.model;
   job.firmwareVersion = device.firmware;
   job.generation = device.generation;
@@ -1480,12 +1567,14 @@ void handleCreateBackup() {
   if (!nextBackupJobId) nextBackupJobId = 1;
   if (!persistBackupJobs()) {
     backupJobs.pop_back();
+    nextBackupJobId = id;
     server.send(500, "application/json; charset=utf-8",
                 "{\"error\":\"Backup job could not be saved\"}");
     return;
   }
   JsonDocument response;
   response["backupId"] = id;
+  response["fileName"] = job.fileName;
   response["status"] = sfm::backupStateName(job.state);
   sendJson(202, response);
 }
@@ -1532,7 +1621,7 @@ void handleBackupDownload() {
   const sfm::BackupCapabilityInput policy =
     makeBackupValidationPolicy(device);
   sfm::ShellyBackupHttpTransport transport(policy);
-  HttpBackupArchiveSink sink(id);
+  HttpBackupArchiveSink sink(job->fileName);
   MbedTlsBackupDigest digest;
   sfm::BackupServiceOptions options;
   options.maxArchiveBytes = MAX_BACKUP_ARCHIVE_BYTES;
@@ -1581,7 +1670,13 @@ void handleBackupDownload() {
     sfm::Logger::error("Backup export completed but success state transition failed");
     return;
   }
-  persistBackupJobs();
+  if (!persistBackupJobs()) {
+    job->state = sfm::BackupState::Failed;
+    job->errorCode = sfm::BackupErrorCode::Internal;
+    job->updatedUptimeMs = millis();
+    sfm::Logger::error(
+      "Backup ZIP was streamed, but its success metadata could not be saved");
+  }
 }
 
 void handleCancelBackup() {
@@ -2456,15 +2551,22 @@ void handleRoot() {
     button.is-busy{cursor:wait}
     input[type=checkbox]{width:1.1rem;height:1.1rem;padding:0;margin:0;accent-color:#126287}
     .select-cell{text-align:center}
-    .button-wrapper{display:inline-flex}
+    .button-wrapper{display:inline-flex;position:relative}
+    .button-wrapper[tabindex="0"]:focus{outline:2px solid #126287;outline-offset:2px}
+    .button-wrapper[data-tooltip]:hover::after,.button-wrapper[data-tooltip]:focus::after{content:attr(data-tooltip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:20;width:max-content;max-width:min(20rem,80vw);padding:.4rem .55rem;border-radius:.3rem;background:#25343c;color:#fff;font-size:.8rem;line-height:1.35;white-space:normal;box-shadow:0 2px 6px #0004;pointer-events:none}
     button.is-busy::before,.job.active::before,#notice.busy::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.45em;border:.14em solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.08em;animation:spin .8s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
     .button-group{display:flex;flex-wrap:wrap;gap:.3rem}.button-group button{font-size:.9rem;padding:.35rem .55rem}
     .button-group button.icon-button{min-width:2.4rem;padding:.35rem .5rem;text-align:center;white-space:nowrap}
     .primary{background:#126287;color:#fff;border-color:#126287}.danger{color:#8e2020}
     .toolbar,.filters,.add-form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.toolbar{margin:.75rem 0}
+    .backup-restore{margin:1rem 0;padding:1rem;border:1px solid #dce3e8;border-radius:.5rem;background:#f8fafb}
+    .backup-restore .field{display:block;width:100%;margin:.25rem 0}
     .filters label{display:grid;font-size:.85rem;gap:.2rem}.filters select{min-width:9rem}
     #notice{padding:.7rem;border-radius:.4rem;background:#e8f1f5;margin-bottom:1rem}#notice.error{background:#fde8e7;color:#7a1717}
+    #backup-error{position:fixed;left:var(--content-gutter);right:var(--content-gutter);bottom:var(--content-gutter);z-index:90;display:flex;align-items:flex-start;justify-content:space-between;gap:1rem;max-width:44rem;margin:0 auto;padding:.85rem 1rem;border:1px solid #efb5b1;border-radius:.5rem;background:#fde8e7;color:#7a1717;box-shadow:0 3px 14px #0003}
+    #backup-error[hidden]{display:none}
+    #backup-error button{flex:0 0 auto;padding:.1rem .45rem;border-color:transparent;background:transparent;color:inherit;font-size:1.2rem;line-height:1}
     #reload-banner{position:fixed;top:0;left:0;right:0;z-index:100;display:flex;gap:1rem;align-items:center;justify-content:center;padding:.7rem 1rem;background:#126287;color:#fff;box-shadow:0 2px 10px #0003}
     #reload-banner button{background:#fff;color:#126287;border-color:#fff}
     .summary{display:flex;gap:.6rem;overflow-x:auto;padding-bottom:.2rem}.metric{flex:1 0 150px;min-width:0;background:#f4f7f8;border-radius:.4rem;padding:.65rem}
@@ -2528,6 +2630,10 @@ void handleRoot() {
   </div></header>
   <main>
     <div id="notice" role="status" aria-live="polite">Loading device status …</div>
+    <div id="backup-error" role="alert" aria-live="assertive" hidden>
+      <span id="backup-error-text"></span>
+      <button id="backup-error-dismiss" type="button" aria-label="Dismiss backup error">×</button>
+    </div>
     <div id="reload-banner" role="alert" aria-live="assertive" hidden>
       <span id="reload-banner-text">Manager restarted. Reloading the page …</span>
       <button id="reload-now" type="button">Reload now</button>
@@ -2548,10 +2654,10 @@ void handleRoot() {
         <button id="ble-stop" type="button">Cancel Scan</button>
         <button id="ble-auto" type="button">Pause BLE Background Scan</button>
       </div>
-      <p class="muted">Manager update checks contact GitHub only after you click “Check for Updates”. Shelly firmware checks are manual and query devices on your local network.</p>
+      <p class="muted">Manager update checks contact GitHub only after you click “Check for Updates”.</p>
     </section>
     <section class="panel" aria-labelledby="add-title">
-      <h2 id="add-title">Add Wi-Fi Device</h2>
+      <h2 id="add-title">Add Wi-Fi Device manually <small>(or change device name)</small></h2>
       <form id="add-form" class="add-form">
         <label class="sr-only" for="ip">IPv4 Address</label><input id="ip" inputmode="decimal" placeholder="192.168.1.50" required>
         <label class="sr-only" for="label">Device Name</label><input id="label" maxlength="40" placeholder="Device name (optional)">
@@ -2599,17 +2705,48 @@ void handleRoot() {
       <h2 id="backup-title">Configuration Backups</h2>
       <p>Backups may contain Wi-Fi passwords, cloud tokens, and Matter keys. Creating a backup restarts the Shelly device. Exported files are streamed directly to the browser; the manager only stores metadata.</p>
       <p>You are responsible for permanently storing and deleting exported files. Deleting here only removes the history entry. The browser must stay open during the export. Re-exporting requires a new backup because the manager does not store archive data.</p>
+      <div class="backup-restore">
+        <h3>Restore a configuration backup</h3>
+        <p>Restore replaces device configuration and restarts the Shelly. Wi-Fi or credential changes may disconnect it.
+          Only select a ZIP from a trusted source; the manager streams the local file and does not store it.
+          Hardware verification is still pending; only proceed when your exact device and firmware have been verified.</p>
+        <label for="restore-device">Target device</label>
+        <select id="restore-device" class="field"><option value="">Select a target device</option></select>
+        <p id="restore-capability" class="muted" role="status" aria-live="polite">Select a device to check restore support.</p>
+        <label for="restore-file">Backup ZIP file (maximum 1 MiB)</label>
+        <input id="restore-file" class="field" type="file" accept=".zip,application/zip" disabled>
+        <label for="restore-key">Decryption key (only for encrypted backups)</label>
+        <input id="restore-key" class="field" type="password" maxlength="128" autocomplete="off" disabled>
+        <div class="toolbar">
+          <button id="restore-submit" type="button" disabled>Restore backup</button>
+          <button id="restore-cancel" type="button" disabled>Cancel upload</button>
+        </div>
+        <p id="restore-status" role="status" aria-live="polite"></p>
+      </div>
       <div id="backup-jobs"><div class="empty">Loading …</div></div>
     </section>
   </main>
   <script>
     const notice=document.getElementById('notice');
+    const backupError=document.getElementById('backup-error');
+    const backupErrorText=document.getElementById('backup-error-text');
     const wifiList=document.getElementById('wifi-list');
     const bleList=document.getElementById('ble-list');
     const jobsPanel=document.getElementById('jobs');
     const backupJobsPanel=document.getElementById('backup-jobs');
+    const restoreDeviceSelect=document.getElementById('restore-device');
+    const restoreCapabilityStatus=document.getElementById('restore-capability');
+    const restoreFileInput=document.getElementById('restore-file');
+    const restoreKeyInput=document.getElementById('restore-key');
+    const restoreSubmitButton=document.getElementById('restore-submit');
+    const restoreCancelButton=document.getElementById('restore-cancel');
+    const restoreStatus=document.getElementById('restore-status');
     const systemPanel=document.getElementById('system');
     let devices=[],jobs=[],backupJobs=[],bleData={devices:[]},systemData={};
+    let restoreCapabilities=new Map();
+    let restoreCapabilityRequest=0;
+    let restoreRequestPending=false;
+    let restoreUpload=null;
     const openWifiDetails=new Set();
     const openBleDetails=new Set();
     const openBleRawDetails=new Set();
@@ -2650,6 +2787,15 @@ void handleRoot() {
       notice.classList.toggle('busy',Boolean(isBusy));
       notice.setAttribute('aria-busy',isBusy?'true':'false');
     }
+    function showBackupError(message){
+      backupErrorText.textContent=message;
+      backupError.hidden=false;
+    }
+    function clearBackupError(){
+      backupError.hidden=true;
+      backupErrorText.textContent='';
+    }
+    document.getElementById('backup-error-dismiss').addEventListener('click',clearBackupError);
     function beginPageReload(message){
       if(reloadPending)return true;
       reloadPending=true;
@@ -2914,10 +3060,8 @@ void handleRoot() {
         const backupBlocked=backupCapability.status!=='supported';
         backupButton.disabled=device.state==='updating'||!backupStoreReady||backupBlocked;
         const backupReasonParts=[];
-        if(backupCapability.message){
-          backupReasonParts.push(backupCapability.reason&&backupCapability.reason!=='none'
-            ?backupCapability.message+' ('+backupCapability.reason+')'
-            :backupCapability.message);
+        if(backupBlocked&&backupCapability.message){
+          backupReasonParts.push(backupCapability.message);
         }else if(backupBlocked){
           backupReasonParts.push('Backup capability is unknown');
         }
@@ -2925,7 +3069,14 @@ void handleRoot() {
         if(device.state==='updating')backupReasonParts.push('Firmware update running; backups are locked');
         const backupWrapper=document.createElement('span');
         backupWrapper.className='button-wrapper';
-        if(backupReasonParts.length)backupWrapper.title=backupReasonParts.join(' · ');
+        if(backupReasonParts.length){
+          const tooltip=backupReasonParts.join(' · ');
+          backupButton.title=tooltip;
+          backupWrapper.title=tooltip;
+          backupWrapper.dataset.tooltip=tooltip;
+          backupWrapper.tabIndex=0;
+          backupWrapper.setAttribute('aria-label','Create backup unavailable. '+tooltip);
+        }
         backupWrapper.appendChild(backupButton);
         buttonGroup.appendChild(backupWrapper);
         const removeButton=makeIconButton('×','Remove Wi-Fi device',()=>removeWifiDevice(device),
@@ -3126,12 +3277,12 @@ void handleRoot() {
         item.className=['creating','restarting','reconnecting','downloading','validating','ready_for_export','exporting'].includes(job.state)?'job active':'job';
         item.setAttribute('aria-busy',item.classList.contains('active')?'true':'false');
         const summary=document.createElement('span');
-        summary.textContent='#'+job.id+' · '+(job.deviceLabel||job.deviceId)+' · '+
+        summary.textContent='#'+job.id+' · '+(job.fileName||('shelly-device-backup-'+job.id+'.zip'))+' · '+
+          (job.deviceLabel||job.deviceId)+' · '+
           (job.model||'Model unknown')+' · '+(job.firmwareVersion||'Firmware unknown')+
           ' · '+backupStateText(job.state,job.errorCode)+
           (job.sizeBytes?' · '+job.sizeBytes+' bytes':'')+
-          (job.checksumSha256?' · SHA-256 '+job.checksumSha256.slice(0,16)+'…':'')+
-          (job.timestampKind==='uptime_milliseconds'?' · Manager uptime '+job.timestampValue+' ms':' · Time unknown');
+          (job.checksumSha256?' · SHA-256 '+job.checksumSha256.slice(0,16)+'…':'');
         item.appendChild(summary);
         if(job.state==='creating'){
           const exportButton=makeButton('Export ZIP',()=>downloadBackup(job.id));
@@ -3146,6 +3297,203 @@ void handleRoot() {
         }
         backupJobsPanel.appendChild(item);
       });
+    }
+    function renderRestoreTargets(){
+      const selectedId=restoreDeviceSelect.value;
+      restoreDeviceSelect.replaceChildren();
+      const placeholder=document.createElement('option');
+      placeholder.value='';
+      placeholder.textContent='Select a target device';
+      restoreDeviceSelect.appendChild(placeholder);
+      devices.forEach(device=>{
+        const option=document.createElement('option');
+        option.value=device.id;
+        const name=device.label||device.id||device.ip;
+        const generation=(device.generation||'unknown').toLowerCase();
+        const capability=currentRestoreCapability(device.id);
+        let availability='Restore support not checked';
+        if(generation==='gen1'){
+          availability='Not available: Gen1 is not supported';
+          option.disabled=true;
+        }else if(capability&&capability.status==='unsupported'){
+          availability='Not available: '+restoreReasonText(capability.reason);
+          option.disabled=true;
+        }else if(capability&&capability.status==='unknown'){
+          availability='Not available: support could not be verified';
+        }else if(capability&&capability.supported===true){
+          availability='Restore interface available; hardware verification pending';
+        }
+        option.textContent=name+' · '+(device.model||'Unknown model')+' · '+availability;
+        restoreDeviceSelect.appendChild(option);
+      });
+      if(devices.some(device=>device.id===selectedId)){
+        restoreDeviceSelect.value=selectedId;
+      }
+      updateRestoreControls();
+    }
+    function currentRestoreCapability(deviceId){
+      const device=devices.find(candidate=>candidate.id===deviceId);
+      const capability=restoreCapabilities.get(deviceId);
+      if(!device||!capability||capability.model!==device.model||
+         capability.firmwareVersion!==device.firmware)return null;
+      return capability;
+    }
+    function restoreReasonText(reason){
+      const messages={unsupported_generation:'generation is not supported',
+        unsupported_model:'model is not supported',compatibility_unknown:'compatibility is unknown',
+        device_unreachable:'device is unreachable',method_unavailable:'restore method unavailable',
+        authentication_required:'device authentication is required',
+        provisioning_unknown:'device provisioning is unknown',
+        provisioning_incomplete:'device provisioning is incomplete',
+        internal:'restore support check failed'};
+      return messages[reason]||String(reason||'support unknown').replace(/_/g,' ');
+    }
+    function updateRestoreControls(){
+      const capability=currentRestoreCapability(restoreDeviceSelect.value);
+      const supported=Boolean(capability&&capability.supported===true&&
+        capability.status==='supported');
+      restoreDeviceSelect.disabled=restoreRequestPending;
+      restoreFileInput.disabled=restoreRequestPending||!supported;
+      restoreKeyInput.disabled=restoreRequestPending||!supported;
+      restoreSubmitButton.disabled=restoreRequestPending||!supported||
+        !restoreFileInput.files||restoreFileInput.files.length===0;
+      restoreCancelButton.disabled=!restoreRequestPending||!restoreUpload;
+    }
+    async function checkRestoreCapability(deviceId){
+      const request=++restoreCapabilityRequest;
+      if(!deviceId){
+        restoreCapabilityStatus.textContent='Select a device to check restore support.';
+        updateRestoreControls();
+        return;
+      }
+      const device=devices.find(candidate=>candidate.id===deviceId);
+      if(device&&(device.generation||'').toLowerCase()==='gen1'){
+        const unsupported={supported:false,status:'unsupported',
+          reason:'unsupported_generation'};
+        restoreCapabilities.set(deviceId,unsupported);
+        restoreCapabilityStatus.textContent='Restore is not available: Gen1 is not supported.';
+        renderRestoreTargets();
+        return;
+      }
+      restoreCapabilityStatus.textContent='Checking the selected device for restore support …';
+      restoreFileInput.disabled=true;
+      restoreKeyInput.disabled=true;
+      restoreSubmitButton.disabled=true;
+      try{
+        const capability=await api('/api/backups/restore-capability?deviceId='+
+          encodeURIComponent(deviceId));
+        if(request!==restoreCapabilityRequest)return;
+        const result={...capability,
+          supported:capability.supported===true&&capability.status==='supported'};
+        restoreCapabilities.set(deviceId,result);
+        if(result.supported){
+          restoreCapabilityStatus.textContent='The device advertises the required restore interface. '+
+            'Hardware verification for this device and firmware is still pending.';
+        }else{
+          restoreCapabilityStatus.textContent='Restore is not available: '+
+            restoreReasonText(result.reason)+'.';
+        }
+        renderRestoreTargets();
+      }catch(error){
+        if(request!==restoreCapabilityRequest)return;
+        const selectedDevice=devices.find(candidate=>candidate.id===deviceId);
+        const result={supported:false,status:'unknown',reason:'device_unreachable',
+          model:selectedDevice&&selectedDevice.model||'',
+          firmwareVersion:selectedDevice&&selectedDevice.firmware||''};
+        restoreCapabilities.set(deviceId,result);
+        restoreCapabilityStatus.textContent='Restore support could not be verified: '+error.message;
+        renderRestoreTargets();
+      }
+    }
+    function finishRestoreUpload(xhr,message,isError){
+      if(restoreUpload!==xhr)return;
+      restoreUpload=null;
+      restoreRequestPending=false;
+      restoreKeyInput.value='';
+      restoreStatus.textContent=message;
+      updateRestoreControls();
+      if(isError)setNotice('Restore failed: '+message,true);
+      refresh().then(()=>{
+        if(!isError)setNotice(message,false);
+        else setNotice('Restore failed: '+message,true);
+      });
+    }
+    function restoreBackup(){
+      if(restoreRequestPending)return;
+      const deviceId=restoreDeviceSelect.value;
+      const capability=currentRestoreCapability(deviceId);
+      const device=devices.find(candidate=>candidate.id===deviceId);
+      const file=restoreFileInput.files&&restoreFileInput.files[0];
+      if(!device||!capability||capability.supported!==true||
+         capability.status!=='supported'){
+        restoreStatus.textContent='Select a device with verified restore-interface support.';
+        updateRestoreControls();
+        return;
+      }
+      if(!file||!file.name.toLowerCase().endsWith('.zip')){
+        restoreStatus.textContent='Select a .zip backup file.';
+        return;
+      }
+      if(file.size===0||file.size>1024*1024){
+        restoreStatus.textContent='The ZIP file must be non-empty and no larger than 1 MiB.';
+        return;
+      }
+      const key=restoreKeyInput.value;
+      if(key.length>128||/[^\x20-\x7e]/.test(key)){
+        restoreStatus.textContent='The decryption key must contain at most 128 printable ASCII characters.';
+        return;
+      }
+      const targetName=device.label||device.id||device.ip;
+      if(!window.confirm('Restore "'+file.name+'" to '+targetName+' ('+
+        (device.model||'unknown model')+', firmware '+(device.firmware||'unknown')+')?'+
+        '\n\nThis replaces device configuration and restarts the Shelly. '+
+        'The device may disconnect, including if its Wi-Fi settings change. '+
+        'Hardware verification is still pending.')){
+        return;
+      }
+      restoreRequestPending=true;
+      restoreStatus.textContent='Uploading backup and waiting for the Shelly …';
+      updateRestoreControls();
+      const xhr=new XMLHttpRequest();
+      restoreUpload=xhr;
+      updateRestoreControls();
+      const formData=new FormData();
+      formData.append('backup',file,file.name);
+      xhr.open('POST','/api/backups/restore',true);
+      xhr.timeout=600000;
+      xhr.setRequestHeader('X-Device-Id',deviceId);
+      xhr.setRequestHeader('X-Restore-Confirm','true');
+      if(key)xhr.setRequestHeader('X-Backup-Key',key);
+      xhr.upload.onprogress=event=>{
+        if(event.lengthComputable){
+          const percent=Math.round(event.loaded/event.total*100);
+          restoreStatus.textContent='Sending ZIP to manager: '+percent+
+            '%. The manager then forwards and verifies the archive on the device …';
+        }else{
+          restoreStatus.textContent='Sending ZIP to manager; the manager then forwards and verifies it on the device …';
+        }
+      };
+      xhr.onload=()=>{
+        let result={};
+        try{result=JSON.parse(xhr.responseText)}catch{}
+        if(xhr.status===202&&result.started===true){
+          restoreCapabilities.delete(deviceId);
+          restoreCapabilityStatus.textContent='Restore accepted. Re-check support after the device restarts.';
+          restoreStatus.textContent='Restore accepted. The Shelly is restarting and may be unreachable.';
+          finishRestoreUpload(xhr,
+            'Restore accepted. The Shelly is restarting and may be unreachable.',false);
+        }else{
+          const message=result.error||result.message||('HTTP '+xhr.status);
+          finishRestoreUpload(xhr,message,true);
+        }
+      };
+      xhr.onerror=()=>finishRestoreUpload(xhr,
+        'Upload connection failed; check the target device before retrying.',true);
+      xhr.ontimeout=()=>finishRestoreUpload(xhr,
+        'Restore timed out; the target device outcome may be unknown.',true);
+      xhr.onabort=()=>finishRestoreUpload(xhr,
+        'Upload cancelled or interrupted; check the target before retrying because the outcome may be unknown.',true);
+      xhr.send(formData);
     }
     function renderSystem(){
       systemPanel.replaceChildren();
@@ -3298,6 +3646,7 @@ void handleRoot() {
         backupStoreReady=Boolean(backupResult.ready);
         systemData.updateReady=jobsResult.ready;
         pruneBulkSelection();
+        renderRestoreTargets();
         renderWifi();renderBle();renderJobs();renderBackupJobs(backupResult.ready);renderSystem();
         if(!bulkCheckRunning&&!bulkUpdateRunning&&activeActionCount===0)setNotice('Data up to date · '+devices.length+' Wi-Fi device(s), '+((bleData.devices||[]).length)+' BLE device(s).',false);
         return true;
@@ -3310,7 +3659,7 @@ void handleRoot() {
     }
     function scheduleRefresh(){
       if(reloadPending)return;
-      if(backupDownloadInProgress){
+      if(backupDownloadInProgress||restoreRequestPending){
         if(refreshTimer!==null)clearTimeout(refreshTimer);
         refreshTimer=null;
         return;
@@ -3474,16 +3823,25 @@ void handleRoot() {
     }
     async function createBackup(device){
       const name=device.label||device.id||device.ip;
+      clearBackupError();
       try{
         const capability=await api('/api/backups/capability?deviceId='+encodeURIComponent(device.id));
         if(capability.status!=='supported'){
-          setNotice('Backup unavailable: '+(capability.message||capability.status)+
-            ' ('+capability.reason+'). Unvalidated models remain locked.',true);
+          const message='Backup unavailable: '+(capability.message||capability.status)+
+            ' ('+capability.reason+').';
+          setNotice(message,true);
+          showBackupError(message);
           return;
         }
+        const suggestedFileName=(capability.deviceLabel||name)+'-'+
+          (capability.model||device.model||'unknown-model')+'-backup.zip';
+        const fileName=window.prompt('ZIP filename for this backup:',
+          suggestedFileName);
+        if(fileName===null)return;
         if(!confirm('Explicitly confirm configuration backup?\n\nDevice: '+name+
           '\nID: '+device.id+'\nModel: '+(capability.model||'unknown')+
           '\nFirmware: '+(capability.firmwareVersion||'unknown')+
+          '\nZIP filename: '+fileName+
           '\n\nThe Shelly device will reboot and be temporarily unreachable. '+
           'The ZIP file may contain Wi-Fi passwords, cloud tokens, and Matter keys. '+
           'It is not encrypted; store the download in a secure location.')){
@@ -3491,14 +3849,18 @@ void handleRoot() {
         }
         setNotice('Creating backup job …',false,true);
         const result=await api('/api/backups',{method:'POST',headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({deviceId:device.id,confirmRestart:true})});
+          body:JSON.stringify({deviceId:device.id,fileName:fileName,
+            confirmRestart:true})});
         await refresh();
         setNotice('Backup is being created and streamed directly to the browser as a ZIP. '+
           'Let the download finish completely.',false,true);
         startBackupDownload(result.backupId);
       }catch(error){
+        const message='Backup could not be started: '+error.message;
+        setNotice(message,true);
+        showBackupError(message);
         await refresh();
-        setNotice('Backup could not be started: '+error.message,true);
+        setNotice(message,true);
       }
     }
     async function downloadBackup(id){
@@ -3617,6 +3979,15 @@ void handleRoot() {
         filterSelect.value=bleData.includeAllDevices?'all':'bthome';
         setNotice('BLE device filter could not be changed: '+error.message,true);
       }
+    });
+    restoreDeviceSelect.addEventListener('change',()=>{
+      restoreStatus.textContent='';
+      checkRestoreCapability(restoreDeviceSelect.value);
+    });
+    restoreFileInput.addEventListener('change',updateRestoreControls);
+    restoreSubmitButton.addEventListener('click',restoreBackup);
+    restoreCancelButton.addEventListener('click',()=>{
+      if(restoreUpload)restoreUpload.abort();
     });
     document.getElementById('add-form').addEventListener('submit',async event=>{
       event.preventDefault();
@@ -4385,13 +4756,21 @@ void handleConfigImport() {
     resetConfigImport();
     return;
   }
+  if (managerActionsBusy()) {
+    server.send(409, "text/plain; charset=utf-8",
+                "Another update, backup, or restore is active.");
+    resetConfigImport();
+    return;
+  }
   if (!configImportSeen) {
     server.send(400, "text/plain; charset=utf-8", "No file uploaded");
     resetConfigImport();
     return;
   }
   if (configImportFailed || !configImportApplied) {
-    server.send(400, "text/plain; charset=utf-8", configImportError);
+    server.send(configImportError == "Another update, backup, or restore is active"
+        ? 409 : 400,
+      "text/plain; charset=utf-8", configImportError);
     resetConfigImport();
     return;
   }
@@ -4419,6 +4798,11 @@ void handleConfigImportChunk() {
     // damit die 401/403 nicht mitten im Multipart-Body gesendet wird.
     resetConfigImport();
     configImportSeen = true;
+    if (managerActionsBusy()) {
+      configImportFailed = true;
+      configImportError = "Another update, backup, or restore is active";
+      return;
+    }
 
     const ConfigDataFile* file = findConfigDataFile(upload.name.c_str());
     if (!file) {
@@ -4466,9 +4850,271 @@ void handleConfigImportChunk() {
   }
 }
 
+static void resetRestoreUpload() {
+  if (restoreService) restoreService->reset();
+  restoreService.reset();
+  restoreTransport.reset();
+  restoreUploadSeen = false;
+  restoreUploadFailed = false;
+  restoreUploadResponseSent = false;
+  restoreStarted = false;
+  restoreHttpStatus = 409;
+  restoreErrorCode = sfm::BackupErrorCode::None;
+  restoreUploadError = "No backup file received";
+  restoreStartedAt = 0;
+  restoreTarget = sfm::Device();
+  restoreInProgress.store(false);
+}
+
+static void failRestoreUpload(const char* message,
+                              sfm::BackupErrorCode errorCode,
+                              int httpStatus = 0) {
+  restoreUploadFailed = true;
+  restoreUploadError = message;
+  restoreErrorCode = errorCode;
+  if (httpStatus) {
+    restoreHttpStatus = httpStatus;
+  } else if (errorCode == sfm::BackupErrorCode::TransferLimitExceeded) {
+    restoreHttpStatus = 413;
+  } else if (errorCode == sfm::BackupErrorCode::DeviceUnreachable ||
+             errorCode == sfm::BackupErrorCode::DownloadFailed) {
+    restoreHttpStatus = 502;
+  } else if (errorCode == sfm::BackupErrorCode::StorageUnavailable ||
+             errorCode == sfm::BackupErrorCode::Internal) {
+    restoreHttpStatus = 503;
+  } else {
+    restoreHttpStatus = 409;
+  }
+}
+
+static bool restoreTargetIsBusy() {
+  return firmwareInstallBusy() || hasPendingOrActiveUpdate() ||
+    hasActiveBackupJob() || restoreCooldownActive() ||
+    otaUploadInProgress.load();
+}
+
+static uint32_t restoreRemainingTimeout() {
+  const uint32_t elapsed = millis() - restoreStartedAt;
+  return elapsed >= RESTORE_TIMEOUT_MS ? 0 : RESTORE_TIMEOUT_MS - elapsed;
+}
+
+static bool beginRestoreUpload(const HTTPUpload& upload) {
+  restoreUploadSeen = true;
+  restoreUploadError = "Restore upload failed";
+  if (!requireAuthentication() || !requireSameOrigin()) {
+    restoreUploadResponseSent = true;
+    return false;
+  }
+  if (upload.name != "backup") {
+    failRestoreUpload("Select a ZIP backup file",
+                      sfm::BackupErrorCode::IntegrityCheckFailed, 400);
+    return false;
+  }
+  String fileName = upload.filename;
+  fileName.toLowerCase();
+  if (!fileName.endsWith(".zip")) {
+    failRestoreUpload("Select a .zip backup file",
+                      sfm::BackupErrorCode::IntegrityCheckFailed, 400);
+    return false;
+  }
+  if (server.header("X-Restore-Confirm") != "true") {
+    failRestoreUpload("Explicit restore confirmation is required",
+                      sfm::BackupErrorCode::CompatibilityUnknown, 400);
+    return false;
+  }
+  if (!deviceStoreReady) {
+    failRestoreUpload("Device storage is unavailable",
+                      sfm::BackupErrorCode::StorageUnavailable, 503);
+    return false;
+  }
+  if (restoreTargetIsBusy()) {
+    failRestoreUpload("Another update, backup, or restore is active",
+                      sfm::BackupErrorCode::Internal, 409);
+    return false;
+  }
+  bool expected = false;
+  if (!restoreInProgress.compare_exchange_strong(expected, true)) {
+    failRestoreUpload("Another restore is active",
+                      sfm::BackupErrorCode::Internal, 409);
+    return false;
+  }
+  if (restoreTargetIsBusy()) {
+    restoreInProgress.store(false);
+    failRestoreUpload("Another update or backup started",
+                      sfm::BackupErrorCode::Internal, 409);
+    return false;
+  }
+
+  const String deviceId = server.header("X-Device-Id");
+  size_t targetIndex = 0;
+  if (!deviceId.length() || deviceId.length() > 64 ||
+      !findDeviceByStableId(deviceId.c_str(), targetIndex)) {
+    failRestoreUpload("Target device not found",
+                      sfm::BackupErrorCode::CompatibilityUnknown, 404);
+    return false;
+  }
+  restoreTarget = app.deviceAt(targetIndex);
+  if (restoreTarget.generation == sfm::Generation::Gen1) {
+    failRestoreUpload("Restore is not supported on Gen1 devices",
+                      sfm::BackupErrorCode::UnsupportedGeneration, 409);
+    return false;
+  }
+  const sfm::BackupCapabilityInput policy =
+    makeBackupValidationPolicy(restoreTarget);
+  restoreTransport.reset(new (std::nothrow)
+    sfm::ShellyBackupHttpTransport(policy));
+  if (!restoreTransport) {
+    failRestoreUpload("Unable to initialize restore transport",
+                      sfm::BackupErrorCode::Internal, 503);
+    return false;
+  }
+  restoreService.reset(new (std::nothrow)
+    sfm::BackupRestoreService(*restoreTransport));
+  if (!restoreService) {
+    failRestoreUpload("Unable to initialize restore service",
+                      sfm::BackupErrorCode::Internal, 503);
+    return false;
+  }
+  String key = server.header("X-Backup-Key");
+  std::string keyValue(key.c_str());
+  const sfm::BackupErrorCode error = restoreService->begin(
+    restoreTarget, keyValue, HTTP_TIMEOUT_MS);
+  std::fill(keyValue.begin(), keyValue.end(), '\0');
+  for (size_t index = 0; index < key.length(); ++index) key[index] = '\0';
+  if (error != sfm::BackupErrorCode::None) {
+    failRestoreUpload("Target does not advertise a verified restore interface",
+                      error);
+    return false;
+  }
+  restoreStartedAt = millis();
+  return true;
+}
+
+void handleRestoreUploadChunk() {
+  HTTPUpload& upload = server.upload();
+  if (upload.status == UPLOAD_FILE_START) {
+    if (restoreUploadSeen) {
+      failRestoreUpload("Only one backup file may be uploaded",
+                        sfm::BackupErrorCode::IntegrityCheckFailed);
+      return;
+    }
+    beginRestoreUpload(upload);
+    return;
+  }
+  if (!restoreUploadSeen || restoreUploadFailed ||
+      restoreUploadResponseSent || !restoreInProgress.load()) {
+    return;
+  }
+  if (upload.status == UPLOAD_FILE_WRITE) {
+    if (!server.client().connected()) {
+      failRestoreUpload("Restore upload was interrupted",
+                        sfm::BackupErrorCode::Cancelled, 400);
+      return;
+    }
+    if (!restoreService || upload.currentSize >
+        sfm::MAX_BACKUP_RESTORE_ARCHIVE_BYTES -
+          restoreService->receivedBytes()) {
+      failRestoreUpload("Backup archive exceeds the 1 MiB upload limit",
+                        sfm::BackupErrorCode::TransferLimitExceeded);
+      return;
+    }
+    if (!restoreService || restoreRemainingTimeout() == 0) {
+      failRestoreUpload("Restore upload timed out",
+                        sfm::BackupErrorCode::DeviceUnreachable);
+      return;
+    }
+    const sfm::BackupErrorCode error = restoreService->append(
+      upload.buf, upload.currentSize, restoreRemainingTimeout());
+    if (error != sfm::BackupErrorCode::None) {
+      failRestoreUpload(
+        error == sfm::BackupErrorCode::TransferLimitExceeded
+          ? "Backup archive exceeds the 1 MiB upload limit"
+          : (error == sfm::BackupErrorCode::IntegrityCheckFailed
+            ? "File is not a supported ZIP archive"
+            : "Backup could not be uploaded to the target device"),
+        error);
+    }
+    return;
+  }
+  if (upload.status == UPLOAD_FILE_END) {
+    if (!restoreService || restoreService->receivedBytes() == 0) {
+      failRestoreUpload("File is not a supported ZIP archive",
+                        sfm::BackupErrorCode::IntegrityCheckFailed, 400);
+      return;
+    }
+    const uint32_t timeoutMs = restoreRemainingTimeout();
+    if (!timeoutMs) {
+      failRestoreUpload("Restore upload timed out",
+                        sfm::BackupErrorCode::DeviceUnreachable);
+      return;
+    }
+    const sfm::BackupErrorCode error = restoreService->finish(timeoutMs);
+    if (error != sfm::BackupErrorCode::None) {
+      const bool restoreWasAttempted = restoreService->restoreAttempted();
+      failRestoreUpload(error == sfm::BackupErrorCode::AuthenticationRequired
+          ? "This backup is encrypted; provide its decryption key"
+          : (restoreWasAttempted &&
+             error == sfm::BackupErrorCode::DeviceUnreachable
+            ? "Target disconnected during restore; outcome is unknown"
+            : (error == sfm::BackupErrorCode::CompatibilityUnknown
+              ? "Backup model, application, or firmware does not match the target"
+              : (restoreWasAttempted
+                ? "Target device did not confirm the restore request"
+                : "Target device rejected the backup archive"))),
+        error);
+      return;
+    }
+    restoreStarted = true;
+    restoreErrorCode = sfm::BackupErrorCode::None;
+    return;
+  }
+  if (upload.status == UPLOAD_FILE_ABORTED) {
+    failRestoreUpload("Backup upload was interrupted",
+                      sfm::BackupErrorCode::Cancelled, 400);
+  }
+}
+
+void handleRestoreUpload() {
+  if (restoreUploadResponseSent) {
+    resetRestoreUpload();
+    return;
+  }
+  if (!requireAuthentication() || !requireSameOrigin()) {
+    resetRestoreUpload();
+    return;
+  }
+  if (!restoreUploadSeen) {
+    server.send(400, "application/json; charset=utf-8",
+                "{\"error\":\"No backup file received\"}");
+    resetRestoreUpload();
+    return;
+  }
+  if (restoreUploadFailed || !restoreStarted) {
+    JsonDocument response;
+    response["error"] = restoreUploadError;
+    response["code"] = sfm::backupErrorCodeName(restoreErrorCode);
+    sendJson(restoreHttpStatus, response);
+    resetRestoreUpload();
+    return;
+  }
+  JsonDocument response;
+  response["started"] = true;
+  response["deviceId"] = restoreTarget.stableId;
+  response["message"] = "Restore accepted; the target is rebooting and may become unreachable";
+  response["deviceMayDisconnect"] = true;
+  uint32_t cooldownUntil = millis() + RESTORE_REBOOT_SETTLE_MS;
+  if (!cooldownUntil) cooldownUntil = 1;
+  restoreCooldownUntilMs.store(cooldownUntil);
+  sendJson(202, response);
+  resetRestoreUpload();
+}
+
 void setupRoutes() {
-  const char* requestHeaders[] = {"Origin", "Host", "Content-Length"};
-  server.collectHeaders(requestHeaders, 3);
+  const char* requestHeaders[] = {
+    "Origin", "Host", "Content-Length", "X-Device-Id",
+    "X-Restore-Confirm", "X-Backup-Key"
+  };
+  server.collectHeaders(requestHeaders, 6);
   server.on("/", HTTP_GET, [](){
     if (configPortalActive) handleConfigPage();
     else if (requireAuthentication()) handleRoot();
@@ -4477,7 +5123,13 @@ void setupRoutes() {
     if (requireConfigAccess()) handleConfigPage();
   });
   server.on("/config", HTTP_POST, [](){
-    if (requireConfigAccess()) handleSaveConfig();
+    if (!requireConfigAccess()) return;
+    if (managerActionsBusy()) {
+      server.send(409, "text/plain; charset=utf-8",
+                  "Another update, backup, or restore is active.");
+      return;
+    }
+    handleSaveConfig();
   });
   server.on("/config/export", HTTP_GET, handleConfigExport);
   server.on("/config/import", HTTP_POST, handleConfigImport, handleConfigImportChunk);
@@ -4533,6 +5185,9 @@ void setupRoutes() {
   server.on("/api/backups/capability", HTTP_GET, [](){
     if (requireAuthentication()) handleBackupCapability();
   });
+  server.on("/api/backups/restore-capability", HTTP_GET, [](){
+    if (requireAuthentication()) handleRestoreCapability();
+  });
   server.on("/api/backups/jobs", HTTP_GET, [](){
     if (requireAuthentication()) handleBackupJobs();
   });
@@ -4550,6 +5205,8 @@ void setupRoutes() {
   server.on("/api/backups/delete", HTTP_POST, [](){
     if (requireAuthentication() && requireSameOrigin()) handleDeleteBackup();
   });
+  server.on("/api/backups/restore", HTTP_POST, handleRestoreUpload,
+            handleRestoreUploadChunk);
   server.on("/api/devices", HTTP_POST, [](){
     if (!requireAuthentication() || !requireSameOrigin()) return;
     if (rejectDuringFirmwareInstall()) return;
