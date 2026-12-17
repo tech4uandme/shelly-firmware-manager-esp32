@@ -22,6 +22,8 @@ class BackupTransport {
                                   BackupCapabilityInput& capability,
                                   uint32_t timeoutMs) = 0;
   virtual BackupErrorCode createBackup(const Device& device,
+                                       bool encrypted,
+                                       std::string& encryptionKey,
                                        uint32_t timeoutMs) = 0;
   virtual BackupErrorCode restartDevice(const Device& device,
                                         uint32_t timeoutMs) = 0;
@@ -38,6 +40,9 @@ class BackupTransport {
 class BackupArchiveSink {
  public:
   virtual ~BackupArchiveSink() {}
+  virtual void setEncryptionKey(const std::string& encryptionKey) {
+    (void)encryptionKey;
+  }
   virtual bool write(const uint8_t* bytes, size_t length) = 0;
   virtual void abort() = 0;
 };
@@ -55,6 +60,7 @@ struct BackupServiceOptions {
   size_t chunkBytes = 0;
   uint32_t timeoutMs = 0;
   bool restartConfirmed = false;
+  bool encrypted = false;
   BackupCancelledCallback cancelled = nullptr;
   BackupClockCallback clock = nullptr;
   void* callbackContext = nullptr;

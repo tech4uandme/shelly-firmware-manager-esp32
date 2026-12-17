@@ -18,6 +18,8 @@ class ShellyBackupHttpTransport : public BackupTransport,
                                       std::string& appName,
                                       uint32_t timeoutMs) override;
   BackupErrorCode createBackup(const Device& device,
+                               bool encrypted,
+                               std::string& encryptionKey,
                                uint32_t timeoutMs) override;
   BackupErrorCode restartDevice(const Device& device,
                                 uint32_t timeoutMs) override;

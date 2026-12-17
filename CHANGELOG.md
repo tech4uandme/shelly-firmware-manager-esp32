@@ -4,6 +4,15 @@ Notable changes are recorded here.
 
 ## Unreleased
 
+- Show a persistent, animated backup status while the Shelly prepares the
+  archive and display received bytes while the browser streams the download.
+- Let users create encrypted configuration backups. Show the Shelly-generated
+  decryption key after a successful download without persisting it in backup
+  history; unencrypted backups remain available as an explicit choice.
+- Accept direct `Sys.DownloadBackup` chunk payloads as well as JSON-RPC
+  `result`-wrapped payloads, and log bounded, redacted transfer diagnostics.
+- Wait for the post-reboot `Sys.GetStatus.backup` metadata before requesting
+  backup chunks, since the archive is generated during device startup.
 - Name configuration backup ZIP downloads from the device label and model,
   allow an optional user-edited filename, and persist the safe normalized name
   with each backup history job.

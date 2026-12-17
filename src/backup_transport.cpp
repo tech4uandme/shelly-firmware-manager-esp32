@@ -91,6 +91,7 @@ BackupRpcChunkResult parseBackupDownloadChunk(const char* json, size_t length) {
     return parsed;
   }
   JsonVariantConst result = document["result"];
+  if (!result.is<JsonObjectConst>()) result = document.as<JsonVariantConst>();
   if (!result.is<JsonObjectConst>() || !result["data"].is<const char*>() ||
       !result["left"].is<uint64_t>()) {
     parsed.errorCode = BackupErrorCode::IncompleteTransfer;
@@ -116,15 +117,40 @@ BackupRpcChunkResult parseBackupDownloadChunk(const char* json, size_t length) {
   return parsed;
 }
 
-BackupErrorCode parseBackupCreateResponse(const char* json, size_t length) {
+bool parseBackupReadyStatusResponse(const char* json, size_t length) {
+  JsonDocument document;
+  if (!parseJsonObject(json, length, document)) return false;
+  JsonVariantConst status = document["result"];
+  if (!status.is<JsonObjectConst>())
+    status = document.as<JsonVariantConst>();
+  return !status["backup"].isUnbound() && !status["backup"].isNull();
+}
+
+BackupErrorCode parseBackupCreateResponse(const char* json, size_t length,
+                                          bool encrypted,
+                                          std::string& encryptionKey) {
+  encryptionKey.clear();
   JsonDocument document;
   if (!parseJsonObject(json, length, document)) return BackupErrorCode::CreateFailed;
   if (!document["error"].isUnbound())
     return rpcErrorCode(document["error"], BackupErrorCode::CreateFailed);
   const JsonVariantConst result = document["result"];
-  return result.is<JsonObjectConst>() && result["restart_required"].is<bool>() &&
-         result["restart_required"].as<bool>()
-    ? BackupErrorCode::None : BackupErrorCode::CreateFailed;
+  if (!result.is<JsonObjectConst>() || !result["restart_required"].is<bool>() ||
+      !result["restart_required"].as<bool>()) {
+    return BackupErrorCode::CreateFailed;
+  }
+  if (!encrypted) return BackupErrorCode::None;
+
+  if (!result["key"].is<const char*>()) return BackupErrorCode::CreateFailed;
+  const char* key = result["key"].as<const char*>();
+  const size_t keyLength = strlen(key);
+  if (!keyLength || keyLength > 128) return BackupErrorCode::CreateFailed;
+  for (size_t index = 0; index < keyLength; ++index) {
+    const unsigned char value = static_cast<unsigned char>(key[index]);
+    if (value < 0x20 || value > 0x7e) return BackupErrorCode::CreateFailed;
+  }
+  encryptionKey.assign(key, keyLength);
+  return BackupErrorCode::None;
 }
 
 BackupErrorCode parseBackupUploadResponse(
@@ -186,11 +212,11 @@ BackupErrorCode classifyBackupHttpFailure(int statusCode) {
   return BackupErrorCode::DownloadFailed;
 }
 
-std::string makeCreateBackupRpcRequest(uint32_t requestId) {
+std::string makeCreateBackupRpcRequest(uint32_t requestId, bool encrypted) {
   JsonDocument document;
   document["id"] = requestId;
   document["method"] = "Sys.CreateBackup";
-  document["params"]["encrypt"] = false;
+  document["params"]["encrypt"] = encrypted;
   std::string request;
   serializeJson(document, request);
   return request;

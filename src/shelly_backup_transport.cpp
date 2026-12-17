@@ -177,12 +177,16 @@ BackupErrorCode ShellyBackupHttpTransport::postRpc(
   if (sensitivePayload)
     std::fill(requestBytes.begin(), requestBytes.end(), 0);
   if (statusCode < 200 || statusCode >= 300) {
+    Serial.printf("[BACKUP] Shelly RPC HTTP failure: status=%d\n", statusCode);
     http.end();
     return classifyBackupHttpFailure(statusCode);
   }
 
   const int contentLength = http.getSize();
   if (contentLength > static_cast<int>(MAX_BACKUP_RPC_RESPONSE_BYTES)) {
+    Serial.printf("[BACKUP] Shelly RPC response too large: bytes=%d limit=%u\n",
+                  contentLength,
+                  static_cast<unsigned>(MAX_BACKUP_RPC_RESPONSE_BYTES));
     http.end();
     return BackupErrorCode::DownloadFailed;
   }
@@ -190,11 +194,22 @@ BackupErrorCode ShellyBackupHttpTransport::postRpc(
   const int bytesRead = http.writeToStream(&body);
   const bool validBody = bytesRead >= 0 && !body.overflowed() &&
     (contentLength < 0 || bytesRead == contentLength);
+  if (!validBody) {
+    Serial.printf("[BACKUP] Shelly RPC response read failed: status=%d expected=%d received=%d overflow=%s\n",
+                  statusCode, contentLength, bytesRead,
+                  body.overflowed() ? "yes" : "no");
+  }
   if (validBody) response.assign(body.body().c_str(), body.body().length());
   http.end();
   if (!validBody) return BackupErrorCode::DownloadFailed;
-  return rpcErrorCode(response.c_str(), response.size(),
-                      BackupErrorCode::None);
+  const BackupErrorCode error = rpcErrorCode(response.c_str(), response.size(),
+                                             BackupErrorCode::None);
+  if (error != BackupErrorCode::None) {
+    Serial.printf("[BACKUP] Shelly RPC returned an error: responseBytes=%u mapped=%s\n",
+                  static_cast<unsigned>(response.size()),
+                  backupErrorCodeName(error));
+  }
+  return error;
 }
 
 BackupErrorCode ShellyBackupHttpTransport::inspect(
@@ -377,13 +392,22 @@ BackupErrorCode ShellyBackupHttpTransport::inspectRestoreTarget(
 }
 
 BackupErrorCode ShellyBackupHttpTransport::createBackup(
-    const Device& device, uint32_t timeoutMs) {
+    const Device& device, bool encrypted, std::string& encryptionKey,
+    uint32_t timeoutMs) {
+  encryptionKey.clear();
   std::string response;
-  const BackupErrorCode error = postRpc(
-    device, makeCreateBackupRpcRequest(nextRequestId(nextRequestId_)),
+  BackupErrorCode error = postRpc(
+    device, makeCreateBackupRpcRequest(nextRequestId(nextRequestId_), encrypted),
     timeoutMs, response);
-  if (error != BackupErrorCode::None) return error;
-  return parseBackupCreateResponse(response.c_str(), response.size());
+  if (error == BackupErrorCode::None) {
+    error = parseBackupCreateResponse(response.c_str(), response.size(),
+                                      encrypted, encryptionKey);
+  }
+  if (encrypted) {
+    std::fill(response.begin(), response.end(), '\0');
+    response.clear();
+  }
+  return error;
 }
 
 BackupErrorCode ShellyBackupHttpTransport::restartDevice(
@@ -399,20 +423,47 @@ BackupErrorCode ShellyBackupHttpTransport::waitForReconnect(
     const Device& device, uint32_t timeoutMs,
     BackupCancelledCallback cancelled, void* context) {
   const uint32_t startedAt = millis();
+  const auto remainingTimeout = [&]() -> uint32_t {
+    const uint32_t elapsed = millis() - startedAt;
+    return elapsed >= timeoutMs ? 0 : timeoutMs - elapsed;
+  };
+  bool reconnected = false;
   while (millis() - startedAt < timeoutMs) {
     if (cancelled && cancelled(context)) return BackupErrorCode::Cancelled;
+    const uint32_t remaining = remainingTimeout();
+    if (!remaining) break;
     std::string response;
-    const uint32_t remaining = timeoutMs - (millis() - startedAt);
     const BackupErrorCode error = postRpc(
       device, makeRpcRequest(nextRequestId(nextRequestId_),
                              "Shelly.GetDeviceInfo"),
       std::min<uint32_t>(remaining, 1000), response);
-    if (error == BackupErrorCode::None) return BackupErrorCode::None;
+    if (error == BackupErrorCode::None) {
+      reconnected = true;
+      break;
+    }
     if (error == BackupErrorCode::AuthenticationRequired)
       return BackupErrorCode::AuthenticationRequired;
     delay(100);
   }
-  return BackupErrorCode::ReconnectTimeout;
+  if (!reconnected) return BackupErrorCode::ReconnectTimeout;
+
+  while (remainingTimeout() > 0) {
+    if (cancelled && cancelled(context)) return BackupErrorCode::Cancelled;
+    std::string response;
+    const uint32_t remaining = remainingTimeout();
+    BackupErrorCode error = postRpc(
+      device, makeRpcRequest(nextRequestId(nextRequestId_), "Sys.GetStatus"),
+      std::min<uint32_t>(remaining, 1000), response);
+    if (error == BackupErrorCode::AuthenticationRequired)
+      return BackupErrorCode::AuthenticationRequired;
+    if (error == BackupErrorCode::None &&
+        parseBackupReadyStatusResponse(response.c_str(), response.size())) {
+      return BackupErrorCode::None;
+    }
+    delay(250);
+  }
+  Serial.println("[BACKUP] timed out waiting for Sys.GetStatus backup metadata");
+  return BackupErrorCode::DownloadFailed;
 }
 
 BackupErrorCode ShellyBackupHttpTransport::downloadChunk(
@@ -425,9 +476,20 @@ BackupErrorCode ShellyBackupHttpTransport::downloadChunk(
     device, makeDownloadBackupRpcRequest(nextRequestId(nextRequestId_),
                                          offset, length),
     timeoutMs, response);
-  if (error != BackupErrorCode::None) return error;
+  if (error != BackupErrorCode::None) {
+    Serial.printf("[BACKUP] Sys.DownloadBackup request failed at offset=%llu: %s\n",
+                  static_cast<unsigned long long>(offset),
+                  backupErrorCodeName(error));
+    return error;
+  }
   BackupRpcChunkResult parsed =
     parseBackupDownloadChunk(response.c_str(), response.size());
+  if (parsed.errorCode != BackupErrorCode::None) {
+    Serial.printf("[BACKUP] Sys.DownloadBackup response rejected at offset=%llu: responseBytes=%u error=%s\n",
+                  static_cast<unsigned long long>(offset),
+                  static_cast<unsigned>(response.size()),
+                  backupErrorCodeName(parsed.errorCode));
+  }
   if (parsed.errorCode == BackupErrorCode::None) chunk = parsed.chunk;
   return parsed.errorCode;
 }

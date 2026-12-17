@@ -189,6 +189,11 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
   explicit HttpBackupArchiveSink(const std::string& fileName)
     : fileName_(fileName) {}
 
+  void setEncryptionKey(const std::string& encryptionKey) override {
+    clearEncryptionKey();
+    encryptionKey_ = encryptionKey;
+  }
+
   bool write(const uint8_t* bytes, size_t length) override {
     if (!bytes || length == 0) return false;
     if (!started_) {
@@ -198,6 +203,11 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
         toArduinoString(fileName_) + "\"");
       server.sendHeader("Cache-Control", "no-store");
       server.sendHeader("X-Content-Type-Options", "nosniff");
+      if (!encryptionKey_.empty()) {
+        server.sendHeader("X-Backup-Encryption-Key",
+                          toArduinoString(encryptionKey_));
+        clearEncryptionKey();
+      }
       server.send(200, "application/zip", "");
       started_ = true;
     }
@@ -217,6 +227,7 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
 
   void abort() override {
     if (started_) server.client().stop();
+    clearEncryptionKey();
   }
 
   bool finish() {
@@ -231,6 +242,11 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
   bool finished() const { return finished_; }
 
  private:
+  void clearEncryptionKey() {
+    std::fill(encryptionKey_.begin(), encryptionKey_.end(), '\0');
+    encryptionKey_.clear();
+  }
+
   bool writeAll(const uint8_t* bytes, size_t length) {
     size_t written = 0;
     while (written < length) {
@@ -243,6 +259,7 @@ class HttpBackupArchiveSink : public sfm::BackupArchiveSink {
   }
 
   std::string fileName_;
+  std::string encryptionKey_;
   bool started_ = false;
   bool finished_ = false;
 };
@@ -1580,6 +1597,14 @@ void handleCreateBackup() {
 }
 
 void handleBackupDownload() {
+  const String encryptArgument = server.arg("encrypt");
+  if (encryptArgument.length() && encryptArgument != "true" &&
+      encryptArgument != "false") {
+    server.send(400, "application/json; charset=utf-8",
+                "{\"error\":\"encrypt must be true or false\"}");
+    return;
+  }
+  const bool encrypted = encryptArgument == "true";
   uint32_t id = 0;
   if (!readBackupId(id)) {
     server.send(400, "application/json; charset=utf-8",
@@ -1628,6 +1653,7 @@ void handleBackupDownload() {
   options.chunkBytes = sfm::MAX_BACKUP_CHUNK_BYTES;
   options.timeoutMs = BACKUP_TRANSFER_TIMEOUT_MS;
   options.restartConfirmed = true;
+  options.encrypted = encrypted;
   options.cancelled = backupClientDisconnected;
   options.clock = [](void*) { return millis(); };
 
@@ -2556,6 +2582,24 @@ void handleRoot() {
     .button-wrapper[data-tooltip]:hover::after,.button-wrapper[data-tooltip]:focus::after{content:attr(data-tooltip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:20;width:max-content;max-width:min(20rem,80vw);padding:.4rem .55rem;border-radius:.3rem;background:#25343c;color:#fff;font-size:.8rem;line-height:1.35;white-space:normal;box-shadow:0 2px 6px #0004;pointer-events:none}
     button.is-busy::before,.job.active::before,#notice.busy::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.45em;border:.14em solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.08em;animation:spin .8s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
+    .backup-progress{position:fixed;left:var(--content-gutter);right:var(--content-gutter);bottom:var(--content-gutter);z-index:80;max-width:44rem;margin:0 auto;padding:.85rem 1rem;border:1px solid #a9c2ce;border-radius:.5rem;background:#eef6f9;box-shadow:0 3px 14px #0003}
+    .backup-progress[hidden]{display:none}
+    .backup-progress-heading{display:flex;align-items:center;gap:.55rem}
+    .backup-progress-indicator{width:1rem;height:1rem;flex:0 0 1rem;border:.15rem solid #126287;border-right-color:transparent;border-radius:50%}
+    .backup-progress.is-busy .backup-progress-indicator{animation:spin .8s linear infinite}
+    .backup-progress p{margin:.3rem 0 0}
+    .backup-progress-track{height:.35rem;margin-top:.7rem;overflow:hidden;border-radius:1rem;background:#d3e2e8}
+    .backup-progress-track span{display:block;width:35%;height:100%;border-radius:inherit;background:#126287}
+    .backup-progress.is-busy .backup-progress-track span{animation:backup-progress-slide 1.4s ease-in-out infinite alternate}
+    .backup-progress.is-complete{border-color:#9fc9a7;background:#eff8f0;color:#205b2b}
+    .backup-progress.is-complete .backup-progress-indicator{border-color:#287a38;border-radius:50%;position:relative}
+    .backup-progress.is-complete .backup-progress-indicator::after{content:"";position:absolute;left:.2rem;top:.05rem;width:.25rem;height:.45rem;border:solid #287a38;border-width:0 .12rem .12rem 0;transform:rotate(45deg)}
+    .backup-progress.is-complete .backup-progress-track span{width:100%;background:#287a38}
+    .backup-progress.is-error{border-color:#efb5b1;background:#fde8e7;color:#7a1717}
+    .backup-progress.is-error .backup-progress-indicator{border-color:#a32620;border-radius:50%}
+    .backup-progress.is-error .backup-progress-track{display:none}
+    @keyframes backup-progress-slide{from{transform:translateX(-20%)}to{transform:translateX(205%)}}
+    @media(prefers-reduced-motion:reduce){.backup-progress.is-busy .backup-progress-indicator,.backup-progress.is-busy .backup-progress-track span{animation:none}}
     .button-group{display:flex;flex-wrap:wrap;gap:.3rem}.button-group button{font-size:.9rem;padding:.35rem .55rem}
     .button-group button.icon-button{min-width:2.4rem;padding:.35rem .5rem;text-align:center;white-space:nowrap}
     .primary{background:#126287;color:#fff;border-color:#126287}.danger{color:#8e2020}
@@ -2703,6 +2747,14 @@ void handleRoot() {
     </section>
     <section class="panel" aria-labelledby="backup-title">
       <h2 id="backup-title">Configuration Backups</h2>
+      <div id="backup-progress" class="backup-progress" role="status" aria-live="polite" aria-busy="false" hidden>
+        <div class="backup-progress-heading">
+          <span class="backup-progress-indicator" aria-hidden="true"></span>
+          <strong id="backup-progress-title"></strong>
+        </div>
+        <p id="backup-progress-message"></p>
+        <div class="backup-progress-track" aria-hidden="true"><span></span></div>
+      </div>
       <p>Backups may contain Wi-Fi passwords, cloud tokens, and Matter keys. Creating a backup restarts the Shelly device. Exported files are streamed directly to the browser; the manager only stores metadata.</p>
       <p>You are responsible for permanently storing and deleting exported files. Deleting here only removes the history entry. The browser must stay open during the export. Re-exporting requires a new backup because the manager does not store archive data.</p>
       <div class="backup-restore">
@@ -2734,6 +2786,9 @@ void handleRoot() {
     const bleList=document.getElementById('ble-list');
     const jobsPanel=document.getElementById('jobs');
     const backupJobsPanel=document.getElementById('backup-jobs');
+    const backupProgress=document.getElementById('backup-progress');
+    const backupProgressTitle=document.getElementById('backup-progress-title');
+    const backupProgressMessage=document.getElementById('backup-progress-message');
     const restoreDeviceSelect=document.getElementById('restore-device');
     const restoreCapabilityStatus=document.getElementById('restore-capability');
     const restoreFileInput=document.getElementById('restore-file');
@@ -2762,6 +2817,7 @@ void handleRoot() {
     let pageBootUptime=null;
     let reloadPending=false;
     let backupDownloadInProgress=false;
+    let backupProgressHideTimer=null;
     let backupStoreReady=false;
     let fwInstallStatusMessage='';
     let fwInstallRequestPending=false;
@@ -2786,6 +2842,24 @@ void handleRoot() {
       notice.classList.toggle('error',Boolean(isError));
       notice.classList.toggle('busy',Boolean(isBusy));
       notice.setAttribute('aria-busy',isBusy?'true':'false');
+    }
+    function setBackupProgress(title,message,state){
+      if(backupProgressHideTimer!==null){
+        clearTimeout(backupProgressHideTimer);
+        backupProgressHideTimer=null;
+      }
+      backupProgress.hidden=false;
+      backupProgress.className='backup-progress'+(state?' is-'+state:'');
+      backupProgress.setAttribute('aria-busy',state==='busy'?'true':'false');
+      backupProgressTitle.textContent=title;
+      backupProgressMessage.textContent=message;
+    }
+    function hideBackupProgressAfterDelay(){
+      if(backupProgressHideTimer!==null)clearTimeout(backupProgressHideTimer);
+      backupProgressHideTimer=window.setTimeout(()=>{
+        backupProgress.hidden=true;
+        backupProgressHideTimer=null;
+      },8000);
     }
     function showBackupError(message){
       backupErrorText.textContent=message;
@@ -3804,22 +3878,78 @@ void handleRoot() {
       try{await api('/api/update/cancel?id='+id,{method:'POST'});await refresh();setNotice('Update job cancelled.',false)}
       catch(error){setNotice('Cancellation failed: '+error.message,true)}
     }
-    function startBackupDownload(id){
+    async function startBackupDownload(id,encrypted,fileName){
       backupDownloadInProgress=true;
-      const form=document.createElement('form');
-      form.method='POST';
-      form.action='/api/backups/download?id='+encodeURIComponent(id);
-      form.style.display='none';
-      document.body.appendChild(form);
-      form.submit();
-      form.remove();
-      // The web server handles the stream synchronously. Refresh once the
-      // transfer has had time to finish; the request waits until the server
-      // is free again.
-      window.setTimeout(()=>{
+      setBackupProgress('Backup in progress',
+        'The Shelly is restarting and creating the backup. The file will be transferred automatically afterward; please keep this page open.',
+        'busy');
+      try{
+        const response=await fetch('/api/backups/download?id='+encodeURIComponent(id)+
+          '&encrypt='+(encrypted?'true':'false'),{method:'POST',cache:'no-store'});
+        if(!response.ok){
+          const text=await response.text();
+          let data={};
+          try{data=JSON.parse(text)}catch{data={message:text}}
+          throw Error(data.message||data.error||('HTTP '+response.status));
+        }
+        const encryptionKey=response.headers.get('X-Backup-Encryption-Key');
+        if(encrypted&&!encryptionKey){
+          throw Error('The encrypted backup was created, but the Shelly key was not returned.');
+        }
+        setBackupProgress('Transferring backup',
+          'The Shelly has prepared the archive. Transferred: 0 bytes received.',
+          'busy');
+        let archive;
+        if(response.body&&response.body.getReader){
+          const reader=response.body.getReader();
+          const chunks=[];
+          let bytesReceived=0;
+          let lastProgressUpdate=0;
+          while(true){
+            const part=await reader.read();
+            if(part.done)break;
+            chunks.push(part.value);
+            bytesReceived+=part.value.byteLength;
+            const now=Date.now();
+            if(now-lastProgressUpdate>=250){
+              setBackupProgress('Transferring backup',
+                'Transferred to browser: '+bytesReceived.toLocaleString()+
+                ' bytes received.', 'busy');
+              lastProgressUpdate=now;
+            }
+          }
+          setBackupProgress('Transferring backup',
+            'Transferred to browser: '+bytesReceived.toLocaleString()+
+            ' bytes received.', 'busy');
+          archive=new Blob(chunks,{type:'application/zip'});
+        }else{
+          archive=await response.blob();
+        }
+        const downloadUrl=URL.createObjectURL(archive);
+        const link=document.createElement('a');
+        link.href=downloadUrl;
+        link.download=fileName||'backup.zip';
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(()=>URL.revokeObjectURL(downloadUrl),1000);
+        if(encrypted){
+          window.alert('Shelly backup encryption key:\n\n'+encryptionKey+
+            '\n\nStore this key separately. It is not saved by the manager and is required to restore the backup.');
+        }
+        setBackupProgress('Backup download complete',
+          archive.size.toLocaleString()+
+          ' bytes were sent to the browser. Please verify that the download was saved.',
+          'complete');
+        hideBackupProgressAfterDelay();
+        setNotice('Backup download completed.',false);
+      }catch(error){
+        setBackupProgress('Backup failed',error.message,'error');
+        throw error;
+      }finally{
         backupDownloadInProgress=false;
-        refresh();
-      },10000);
+        await refresh();
+      }
     }
     async function createBackup(device){
       const name=device.label||device.id||device.ip;
@@ -3838,25 +3968,40 @@ void handleRoot() {
         const fileName=window.prompt('ZIP filename for this backup:',
           suggestedFileName);
         if(fileName===null)return;
+        const encryptionChoice=window.prompt(
+          'Backup encryption: enter "encrypted" or "unencrypted".','encrypted');
+        if(encryptionChoice===null)return;
+        const encryptionMode=encryptionChoice.trim().toLowerCase();
+        if(encryptionMode!=='encrypted'&&encryptionMode!=='unencrypted'){
+          const message='Choose either "encrypted" or "unencrypted" for the backup.';
+          setNotice(message,true);showBackupError(message);return;
+        }
+        const encrypted=encryptionMode==='encrypted';
         if(!confirm('Explicitly confirm configuration backup?\n\nDevice: '+name+
           '\nID: '+device.id+'\nModel: '+(capability.model||'unknown')+
           '\nFirmware: '+(capability.firmwareVersion||'unknown')+
           '\nZIP filename: '+fileName+
+          '\nEncryption: '+(encrypted?'enabled':'disabled')+
           '\n\nThe Shelly device will reboot and be temporarily unreachable. '+
           'The ZIP file may contain Wi-Fi passwords, cloud tokens, and Matter keys. '+
-          'It is not encrypted; store the download in a secure location.')){
+          (encrypted?'Store the Shelly-generated key separately; the manager will not save it.':
+            'This backup is not encrypted; store the download in a secure location.'))){
           return;
         }
         setNotice('Creating backup job …',false,true);
         const result=await api('/api/backups',{method:'POST',headers:{'Content-Type':'application/json'},
           body:JSON.stringify({deviceId:device.id,fileName:fileName,
             confirmRestart:true})});
+        setBackupProgress('Backup request accepted',
+          'The Shelly is preparing the archive and will restart. Please keep this page open.',
+          'busy');
         await refresh();
         setNotice('Backup is being created and streamed directly to the browser as a ZIP. '+
           'Let the download finish completely.',false,true);
-        startBackupDownload(result.backupId);
+        await startBackupDownload(result.backupId,encrypted,result.fileName);
       }catch(error){
-        const message='Backup could not be started: '+error.message;
+        const message='Backup failed during creation or download: '+error.message;
+        setBackupProgress('Backup failed',error.message,'error');
         setNotice(message,true);
         showBackupError(message);
         await refresh();
@@ -3865,7 +4010,14 @@ void handleRoot() {
     }
     async function downloadBackup(id){
       setNotice('Creating backup and streaming it directly to the browser as a ZIP …',false,true);
-      startBackupDownload(id);
+      try{
+        const job=backupJobs.find(item=>item.id===id);
+        await startBackupDownload(id,false,job&&job.fileName);
+      }catch(error){
+        const message='Backup download failed: '+error.message;
+        setBackupProgress('Backup failed',error.message,'error');
+        setNotice(message,true);showBackupError(message);
+      }
     }
     async function cancelBackup(id){
       try{

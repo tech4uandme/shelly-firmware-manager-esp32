@@ -1,5 +1,7 @@
 #include "backup_service.h"
 
+#include <algorithm>
+
 namespace sfm {
 namespace {
 
@@ -53,6 +55,7 @@ BackupErrorCode runManualBackup(const Device& device,
     return BackupErrorCode::TransferLimitExceeded;
   }
   const uint32_t startedAt = options.clock(options.callbackContext);
+  std::string encryptionKey;
   const auto remainingTimeout = [&]() -> uint32_t {
     const uint32_t elapsed = options.clock(options.callbackContext) - startedAt;
     return elapsed >= options.timeoutMs ? 0 : options.timeoutMs - elapsed;
@@ -62,6 +65,8 @@ BackupErrorCode runManualBackup(const Device& device,
       options.cancelled(options.callbackContext);
   };
   const auto fail = [&](BackupErrorCode error) -> BackupErrorCode {
+    std::fill(encryptionKey.begin(), encryptionKey.end(), '\0');
+    encryptionKey.clear();
     sink.abort();
     if (error == BackupErrorCode::Cancelled) {
       transitionBackup(job, BackupState::Cancelled, error,
@@ -87,8 +92,15 @@ BackupErrorCode runManualBackup(const Device& device,
     return fail(capabilityError(capability));
   timeout = remainingTimeout();
   if (timeout == 0) return fail(BackupErrorCode::DeviceUnreachable);
-  error = transport.createBackup(device, timeout);
+  error = transport.createBackup(device, options.encrypted, encryptionKey,
+                                 timeout);
   if (error != BackupErrorCode::None) return fail(error);
+  if (options.encrypted) {
+    if (encryptionKey.empty()) return fail(BackupErrorCode::CreateFailed);
+    sink.setEncryptionKey(encryptionKey);
+    std::fill(encryptionKey.begin(), encryptionKey.end(), '\0');
+    encryptionKey.clear();
+  }
   if (remainingTimeout() == 0) return fail(BackupErrorCode::DeviceUnreachable);
   if (cancelled()) return fail(BackupErrorCode::Cancelled);
   if (!transitionBackup(job, BackupState::Restarting, BackupErrorCode::None,

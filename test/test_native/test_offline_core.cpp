@@ -209,6 +209,70 @@ void test_backup_restore_upload_protocol_encodes_and_marks_final_chunk() {
   TEST_ASSERT_TRUE(document["params"]["final"].as<bool>());
 }
 
+void test_backup_create_requests_encryption_and_extracts_generated_key() {
+  const std::string encryptedRequest = makeCreateBackupRpcRequest(4, true);
+  JsonDocument encryptedDocument;
+  TEST_ASSERT_FALSE(deserializeJson(encryptedDocument, encryptedRequest));
+  TEST_ASSERT_EQUAL_STRING("Sys.CreateBackup",
+                           encryptedDocument["method"].as<const char*>());
+  TEST_ASSERT_TRUE(encryptedDocument["params"]["encrypt"].as<bool>());
+
+  const char encryptedResponse[] =
+    "{\"id\":4,\"result\":{\"restart_required\":true,\"key\":\"Shelly-key-42\"}}";
+  std::string key;
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    parseBackupCreateResponse(encryptedResponse, strlen(encryptedResponse),
+                              true, key));
+  TEST_ASSERT_EQUAL_STRING("Shelly-key-42", key.c_str());
+
+  const char missingKey[] =
+    "{\"id\":4,\"result\":{\"restart_required\":true}}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::CreateFailed,
+    parseBackupCreateResponse(missingKey, strlen(missingKey), true, key));
+  TEST_ASSERT_TRUE(key.empty());
+
+  const char invalidKey[] =
+    "{\"id\":4,\"result\":{\"restart_required\":true,"
+    "\"key\":\"bad\\r\\nkey\"}}";
+  TEST_ASSERT_EQUAL(BackupErrorCode::CreateFailed,
+    parseBackupCreateResponse(invalidKey, strlen(invalidKey), true, key));
+  TEST_ASSERT_TRUE(key.empty());
+
+  const std::string unencryptedRequest = makeCreateBackupRpcRequest(5, false);
+  JsonDocument unencryptedDocument;
+  TEST_ASSERT_FALSE(deserializeJson(unencryptedDocument, unencryptedRequest));
+  TEST_ASSERT_FALSE(unencryptedDocument["params"]["encrypt"].as<bool>());
+  TEST_ASSERT_EQUAL(BackupErrorCode::None,
+    parseBackupCreateResponse(missingKey, strlen(missingKey), false, key));
+}
+
+void test_backup_download_accepts_result_and_direct_payload_shapes() {
+  const char wrapped[] =
+    "{\"id\":1,\"result\":{\"data\":\"UEsDBA==\",\"left\":17485}}";
+  BackupRpcChunkResult wrappedResult =
+    parseBackupDownloadChunk(wrapped, strlen(wrapped));
+  TEST_ASSERT_EQUAL(BackupErrorCode::None, wrappedResult.errorCode);
+  TEST_ASSERT_EQUAL_UINT(4, wrappedResult.chunk.bytes.size());
+  TEST_ASSERT_EQUAL_UINT64(17485, wrappedResult.chunk.remainingBytes);
+
+  const char direct[] =
+    "{\"data\":\"UEsDBA==\",\"left\":17485}";
+  BackupRpcChunkResult directResult =
+    parseBackupDownloadChunk(direct, strlen(direct));
+  TEST_ASSERT_EQUAL(BackupErrorCode::None, directResult.errorCode);
+  TEST_ASSERT_EQUAL_UINT(4, directResult.chunk.bytes.size());
+  TEST_ASSERT_EQUAL_UINT64(17485, directResult.chunk.remainingBytes);
+}
+
+void test_backup_ready_status_requires_backup_metadata() {
+  const char ready[] = "{\"id\":1,\"result\":{\"backup\":{\"size\":17485}}}";
+  const char direct[] = "{\"backup\":{\"size\":17485}}";
+  const char notReady[] = "{\"id\":1,\"result\":{\"restart_required\":false}}";
+  TEST_ASSERT_TRUE(parseBackupReadyStatusResponse(ready, strlen(ready)));
+  TEST_ASSERT_TRUE(parseBackupReadyStatusResponse(direct, strlen(direct)));
+  TEST_ASSERT_FALSE(parseBackupReadyStatusResponse(notReady, strlen(notReady)));
+}
+
 void test_backup_restore_manifest_is_required_and_bounded() {
   const char uploadAck[] = "{\"id\":1,\"result\":null}";
   TEST_ASSERT_EQUAL(BackupErrorCode::None,
@@ -343,6 +407,9 @@ int main() {
   RUN_TEST(test_backup_metadata_v1_migrates_with_safe_filename_fallback);
   RUN_TEST(test_backup_metadata_v2_persists_filename);
   RUN_TEST(test_backup_restore_upload_protocol_encodes_and_marks_final_chunk);
+  RUN_TEST(test_backup_create_requests_encryption_and_extracts_generated_key);
+  RUN_TEST(test_backup_download_accepts_result_and_direct_payload_shapes);
+  RUN_TEST(test_backup_ready_status_requires_backup_metadata);
   RUN_TEST(test_backup_restore_manifest_is_required_and_bounded);
   RUN_TEST(test_backup_restore_acknowledges_rpc_result_even_when_null);
   RUN_TEST(test_backup_restore_requests_never_require_or_log_a_key);
