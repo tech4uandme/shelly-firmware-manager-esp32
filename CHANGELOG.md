@@ -2,7 +2,7 @@
 
 Notable changes are recorded here.
 
-## Unreleased
+## 2.1.0
 
 - Show a persistent, animated backup status while the Shelly prepares the
   archive and display received bytes while the browser streams the download.
