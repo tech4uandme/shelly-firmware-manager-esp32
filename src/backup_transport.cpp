@@ -161,9 +161,9 @@ BackupErrorCode parseBackupUploadResponse(
     return BackupErrorCode::IntegrityCheckFailed;
   if (!document["error"].isUnbound())
     return rpcErrorCode(document["error"], BackupErrorCode::IntegrityCheckFailed);
-  if (!finalChunk) return BackupErrorCode::None;
   if (document["result"].isUnbound())
     return BackupErrorCode::IntegrityCheckFailed;
+  if (!finalChunk) return BackupErrorCode::None;
   const JsonVariantConst result = document["result"];
   if (!result.is<JsonObjectConst>())
     return BackupErrorCode::IntegrityCheckFailed;
