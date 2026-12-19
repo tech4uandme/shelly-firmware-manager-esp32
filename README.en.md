@@ -5,24 +5,19 @@
 Local firmware manager for **Shelly Gen1–Gen4** devices that runs directly
 on an **ESP32-C6**.
 
-> **Project status:** The source in this repository is licensed under
-> Apache-2.0. Firmware license checks and license-based feature restrictions
-> have been removed. The device has no license, account, or project-server
-> runtime dependency and sends no telemetry. Local management, discovery,
-> and stored inventories work on the LAN without Internet. Manager self-update
-> checks run only after a user action and use signed GitHub release metadata.
-> Shelly firmware checks run daily and on demand, contacting Shellys on the
-> local network; the Shelly itself may need Internet access to obtain firmware.
-> See the [network and data-flow overview](docs/network-and-privacy.md) for
-> triggers, destinations, and data.
+> [!TIP]
+> ## Install in 2 minutes – no toolchain needed
 >
-> This repository currently has one maintainer. Contributions are welcome,
-> but there is no independent or neutral governance and no claim of a large
-> existing community. See [CONTRIBUTING.md](CONTRIBUTING.md) for the process.
+> Plug in an **ESP32-C6** (4 MB flash) via USB and flash it straight from your browser (Chrome, Edge or Opera):
+>
+> **[→ Install in browser](https://spottracker.de/en/flash/)** · [Deutsch](https://spottracker.de/flash/)
+>
+> Prefer the command line or need the raw files? See [Downloads](https://spottracker.de/en/downloads/).
 
-Optional project links: [website](https://www.spottracker.de/en/),
-[downloads](https://spottracker.de/en/downloads), and the external
-[feature board](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3).
+---
+
+🌐 Website: [spottracker.de](https://www.spottracker.de) · 📥 [Downloads](https://spottracker.de/downloads) · 💡 [Feature-Board](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3)
+
 Opening these links contacts those services from your browser; the firmware
 does not depend on them at runtime.
 
@@ -176,3 +171,22 @@ Shelly is a trademark of its respective owner. This independently
 maintainer-led project is not official Shelly software. Firmware updates can
 fail if interrupted (e.g. power loss). There is no security or hardware
 certification and no guarantee of support or recovery.
+
+---
+
+> **Project status:** The source in this repository is licensed under
+> Apache-2.0. The device has no license, account, or project-server
+> runtime dependency and sends no telemetry. 
+> 
+> Local management, discovery,
+> and stored inventories work on the LAN without Internet. Manager self-update
+> checks run only after a user action and use signed GitHub release metadata.
+> 
+> Shelly firmware checks run daily and on demand, contacting Shellys on the
+> local network; the Shelly itself may need Internet access to obtain firmware.
+> See the [network and data-flow overview](docs/network-and-privacy.md) for
+> triggers, destinations, and data.
+>
+> This repository currently has one maintainer. Contributions are welcome,
+> but there is no independent or neutral governance and no claim of a large
+> existing community. See [CONTRIBUTING.md](CONTRIBUTING.md) for the process.

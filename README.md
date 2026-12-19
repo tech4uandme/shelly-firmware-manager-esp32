@@ -4,21 +4,16 @@
 
 Lokaler Firmware-Manager für **Shelly Gen1–Gen4**, der direkt auf einem **ESP32-C6** läuft.
 
-> **Hinweis zum Projektstatus:** Der Quellstand in diesem Repository steht
-> unter Apache-2.0. Lizenzprüfungen und lizenzbedingte Funktionssperren wurden
-> aus der Firmware entfernt. Das Gerät benötigt keinen Lizenz-, Konto- oder
-> Projektserver und sendet keine Telemetrie. Lokale Verwaltung, Discovery und
-> gespeicherte Inventare funktionieren ohne Internet. Manager-Selbstupdates
-> werden nur nach Nutzeraktion über signierte GitHub-Releases geprüft;
-> Shelly-Firmwarechecks laufen täglich sowie auf Anfrage und sprechen die
-> Shellys im lokalen Netz an. Ein Shelly kann für den eigenen Firmwareabruf
-> Internet benötigen. Details stehen in der
-> [Netzwerk- und Datenflussübersicht](docs/network-and-privacy.md).
+> [!TIP]
+> ## In 2 Minuten installieren – ohne Toolchain
 >
-> Das Repository wird derzeit von einem Maintainer geführt. Beiträge sind
-> willkommen, aber es gibt keine unabhängige oder neutrale Governance und
-> keinen Anspruch auf eine große bestehende Community. Siehe
-> [CONTRIBUTING.md](CONTRIBUTING.md).
+> Schließe einen **ESP32-C6** (4 MB Flash) per USB an und spiele die Firmware direkt im Browser auf (Chrome, Edge oder Opera):
+>
+> **[→ Im Browser installieren](https://spottracker.de/flash/)** · [English](https://spottracker.de/en/flash/)
+>
+> Bevorzugst du die Kommandozeile oder benötigst du die Rohdateien? Siehe [Downloads](https://spottracker.de/downloads/).
+
+---
 
 🌐 Website: [spottracker.de](https://www.spottracker.de) · 📥 [Downloads](https://spottracker.de/downloads) · 💡 [Feature-Wunsch einreichen](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3)
 
@@ -181,3 +176,20 @@ eine verlässliche Aussage dazu ist daher nicht möglich. Der Maintainer bleibt
 für Prüfung, Entscheidungen und veröffentlichte Änderungen verantwortlich.
 Künftige Beiträge mit substantieller KI-Unterstützung sollen diese im
 Pull Request nach [CONTRIBUTING.md](CONTRIBUTING.md) offenlegen.
+
+---
+> **Hinweis zum Projektstatus:** Der Quellstand in diesem Repository steht
+> unter Apache-2.0. Das Gerät benötigt keinen Lizenz-, Konto- oder
+> Projektserver und sendet keine Telemetrie. 
+> 
+> Lokale Verwaltung, Discovery und gespeicherte Inventare funktionieren ohne Internet. > Manager-Selbstupdates werden nur nach Nutzeraktion über signierte GitHub-Releases geprüft;
+> 
+> Shelly-Firmwarechecks laufen täglich sowie auf Anfrage und sprechen die
+> Shellys im lokalen Netz an. Ein Shelly kann für den eigenen Firmwareabruf
+> Internet benötigen. Details stehen in der
+> [Netzwerk- und Datenflussübersicht](docs/network-and-privacy.md).
+>
+> Das Repository wird derzeit von einem Maintainer geführt. Beiträge sind
+> willkommen, aber es gibt keine unabhängige oder neutrale Governance und
+> keinen Anspruch auf eine große bestehende Community. Siehe
+> [CONTRIBUTING.md](CONTRIBUTING.md).
