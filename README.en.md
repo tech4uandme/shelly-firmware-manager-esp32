@@ -14,6 +14,10 @@ on an **ESP32-C6**.
 >
 > Prefer the command line or need the raw files? See [Downloads](https://spottracker.de/en/downloads/).
 
+## Demo video
+
+[![Shelly Firmware Manager – demo video](https://img.youtube.com/vi/atK_X6UzMUQ/maxresdefault.jpg)](https://www.youtube.com/watch?v=atK_X6UzMUQ)
+
 ---
 
 🌐 Website: [spottracker.de](https://www.spottracker.de) · 📥 [Downloads](https://spottracker.de/downloads) · 💡 [Feature-Board](https://uservoice.spottracker.de/board?id=da3a9862-2452-47f9-8814-234793cbb0c3)
