@@ -772,7 +772,7 @@ bool isAutomaticFirmwareSourceUnavailable(sfm::DeviceError error,
     (error == sfm::DeviceError::Http && httpCode >= 500 && httpCode < 600);
 }
 
-bool checkGen2(sfm::Device& d, bool automaticCheck = false) {
+bool checkGen2DeviceInfo(sfm::Device& d) {
   String body; int code = 0;
   if (!checkHttpGet(d, "/rpc/Shelly.GetDeviceInfo", body, code)) {
     const sfm::DeviceError error = sfm::classifyHttpFailure(code);
@@ -790,6 +790,13 @@ bool checkGen2(sfm::Device& d, bool automaticCheck = false) {
     return false;
   }
   applyDeviceInfo(d, info);
+  return true;
+}
+
+bool checkGen2(sfm::Device& d, bool automaticCheck = false) {
+  if (!checkGen2DeviceInfo(d)) return false;
+  String body;
+  int code = 0;
 
   body = "";
   if (!checkHttpGet(d, "/rpc/Shelly.CheckForUpdate", body, code)) {
@@ -904,6 +911,15 @@ bool refreshFirmwareStatus(sfm::Device& device, bool automaticCheck = false) {
   if (checkGen2(device, automaticCheck)) return true;
   return device.generation == sfm::Generation::Auto &&
     checkGen1(device, automaticCheck);
+}
+
+bool refreshInstalledFirmwareVersion(sfm::Device& device) {
+  if (device.generation == sfm::Generation::Gen1)
+    return checkGen1(device);
+  if (device.generation == sfm::Generation::Gen2Plus)
+    return checkGen2DeviceInfo(device);
+  if (checkGen2DeviceInfo(device)) return true;
+  return device.generation == sfm::Generation::Auto && checkGen1(device);
 }
 
 bool persistUpdateJobs() {
@@ -1110,6 +1126,7 @@ bool queueUpdateJobs(const std::vector<size_t>& indexes,
     job.targetVersion = targetVersion;
     job.channel = channel;
     job.generation = device.generation;
+    job.message = "Waiting for its turn in the serial update queue";
     job.createdMs = millis();
     job.updatedMs = job.createdMs;
     newJobs.push_back(job);
@@ -1916,6 +1933,7 @@ void handleUpdateJobs() {
     item["id"] = job.id;
     item["deviceId"] = job.deviceId;
     item["deviceLabel"] = job.deviceLabel;
+    item["sourceVersion"] = job.sourceVersion;
     item["targetVersion"] = job.targetVersion;
     item["channel"] = job.channel;
     item["state"] = sfm::updateJobStateName(job.state);
@@ -2174,7 +2192,8 @@ void processUpdateQueue() {
   if (activeIndex < 0) {
     for (sfm::UpdateJob& job : updateJobs) {
       if (job.state == sfm::UpdateJobState::Queued) {
-        persistJobTransition(job, sfm::UpdateJobState::Validating, "Validation started");
+        persistJobTransition(job, sfm::UpdateJobState::Validating,
+                             "Checking that the device and target version are ready");
         return;
       }
     }
@@ -2210,10 +2229,14 @@ void processUpdateQueue() {
       failUpdateJob(job, "Target version is no longer available after re-checking");
       return;
     }
-    persistJobTransition(job, sfm::UpdateJobState::Starting, "Requesting update");
+    persistJobTransition(job, sfm::UpdateJobState::Starting,
+                         "Requesting firmware update");
     return;
   }
   if (job.state == sfm::UpdateJobState::Starting) {
+    job.sourceVersion = device.firmware;
+    job.updatedMs = millis();
+    if (!persistUpdateJobs()) return;
     sfm::DeviceError error = sfm::DeviceError::None;
     int code = 0;
     if (!startDeviceUpdate(job, device, error, code)) {
@@ -2230,18 +2253,19 @@ void processUpdateQueue() {
       return;
     }
     persistJobTransition(job, sfm::UpdateJobState::Running,
-                         "Update request accepted; waiting for device reboot");
+                         "Update request accepted; waiting for the device to restart");
     return;
   }
   const uint32_t now = millis();
   if (job.startedMs && now - job.startedMs >= UPDATE_TIMEOUT_MS) {
-    failUpdateJob(job, "Timeout; target version was not confirmed");
+    failUpdateJob(job, "Timed out before target firmware version " +
+                       job.targetVersion + " was confirmed");
     return;
   }
   if (job.state == sfm::UpdateJobState::Running) {
     if (now - job.updatedMs >= UPDATE_START_DELAY_MS) {
       persistJobTransition(job, sfm::UpdateJobState::Verifying,
-                           "Reconnecting and checking installed version");
+                           "Reconnecting and checking the installed firmware version");
     }
     return;
   }
@@ -2253,24 +2277,58 @@ void processUpdateQueue() {
   }
   if (now - lastVerificationMs < UPDATE_VERIFY_INTERVAL_MS) return;
   lastVerificationMs = now;
-  const bool checked = refreshFirmwareStatus(device);
+  const bool checked = refreshInstalledFirmwareVersion(device);
   device.lastCheckMs = now;
   const bool updateSucceeded = checked && device.firmware == job.targetVersion;
   if (updateSucceeded) {
     device.lastUpdatedMs = now;
-    device.firmwareStatus = sfm::FirmwareStatus::Current;
-    device.lastError = sfm::DeviceError::None;
-    device.lastErrorMessage.clear();
+    device.stableAvailableFirmware.clear();
+    device.betaAvailableFirmware.clear();
+    device.availableFirmware.clear();
+    device.availableChannel.clear();
+    const bool availabilityChecked = refreshFirmwareStatus(device);
+    device.lastCheckMs = millis();
+    const std::string completionMessage = availabilityChecked
+      ? "Target firmware version " + job.targetVersion +
+          " was confirmed; firmware availability was refreshed"
+      : "Target firmware version " + job.targetVersion +
+          " was confirmed; the follow-up firmware check failed: " +
+          (device.lastErrorMessage.empty()
+            ? std::string("availability is unknown")
+            : device.lastErrorMessage);
+    if (!persistDevices()) {
+      sfm::Logger::error("Unable to persist firmware verification status");
+      failUpdateJob(job,
+                    "Firmware verification status could not be saved; update result is unknown");
+      return;
+    }
+    persistJobTransition(job, sfm::UpdateJobState::Succeeded,
+                         completionMessage);
+    return;
   } else {
     device.firmwareStatus = sfm::FirmwareStatus::Updating;
   }
   if (!persistDevices()) {
     sfm::Logger::error("Unable to persist firmware verification status");
+    failUpdateJob(job,
+                  "Firmware verification status could not be saved; update result is unknown");
     return;
   }
-  if (updateSucceeded) {
-    persistJobTransition(job, sfm::UpdateJobState::Succeeded,
-                         "Installed version matches the target version");
+  const std::string verificationMessage = checked
+    ? (device.firmware.empty()
+        ? "Installed version is not confirmed yet; retrying verification for " +
+            job.targetVersion
+        : "Installed version " + device.firmware +
+            " does not match target " + job.targetVersion +
+            "; retrying verification")
+    : "Firmware verification check failed: " +
+        (device.lastErrorMessage.empty()
+          ? std::string("device is unreachable; retrying")
+          : device.lastErrorMessage + "; retrying");
+  if (job.message != verificationMessage) {
+    job.message = verificationMessage;
+    job.updatedMs = now;
+    persistUpdateJobs();
   }
 }
 
@@ -2584,7 +2642,7 @@ void handleRoot() {
     .button-wrapper{display:inline-flex;position:relative}
     .button-wrapper[tabindex="0"]:focus{outline:2px solid #126287;outline-offset:2px}
     .button-wrapper[data-tooltip]:hover::after,.button-wrapper[data-tooltip]:focus::after{content:attr(data-tooltip);position:absolute;left:0;bottom:calc(100% + .35rem);z-index:20;width:max-content;max-width:min(20rem,80vw);padding:.4rem .55rem;border-radius:.3rem;background:#25343c;color:#fff;font-size:.8rem;line-height:1.35;white-space:normal;box-shadow:0 2px 6px #0004;pointer-events:none}
-    button.is-busy::before,.job.active::before,#notice.busy::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.45em;border:.14em solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.08em;animation:spin .8s linear infinite}
+    button.is-busy::before,.job.active::before,.update-job-status.active::before,#notice.busy::before{content:"";display:inline-block;width:.8em;height:.8em;margin-right:.45em;border:.14em solid currentColor;border-right-color:transparent;border-radius:50%;vertical-align:-.08em;animation:spin .8s linear infinite}
     @keyframes spin{to{transform:rotate(360deg)}}
     .backup-progress{position:fixed;left:var(--content-gutter);right:var(--content-gutter);bottom:var(--content-gutter);z-index:80;max-width:44rem;margin:0 auto;padding:.85rem 1rem;border:1px solid #a9c2ce;border-radius:.5rem;background:#eef6f9;box-shadow:0 3px 14px #0003}
     .backup-progress[hidden]{display:none}
@@ -2641,8 +2699,15 @@ void handleRoot() {
     .details{background:#f7f9fa}.details-content{white-space:pre-wrap;overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f8;padding:.75rem;border-radius:.4rem;margin:.5rem 0}
     .ble-detail-grid{display:grid;grid-template-columns:minmax(10rem,1fr) 2fr;gap:.3rem .8rem;margin:.5rem 0 1rem}
     .ble-detail-grid dt{font-weight:600}.ble-detail-grid dd{margin:0;overflow-wrap:anywhere}
-    .job{padding:.6rem 0;border-bottom:1px solid #e1e7eb}.job:last-child{border:0}.job button{margin-left:.5rem}.job.active{color:#126287;font-weight:600}
+    .update-job-status{display:block;margin-top:.25rem;font-size:.85rem;font-weight:600}
+    .update-job-status.active,.job.active{color:#126287}
+    .update-job-status.succeeded,.job.succeeded{color:#145c32}
+    .update-job-status.failed,.job.failed{color:#7a1717}
+    .update-job-status.cancelled,.job.cancelled{color:#6b4900}
+    .update-history-warning{margin:.5rem 0;padding:.6rem .75rem;border:1px solid #efb5b1;border-radius:.4rem;background:#fde8e7;color:#7a1717}
+    .job{padding:.6rem 0;border-bottom:1px solid #e1e7eb}.job:last-child{border:0}.job button{margin-left:.5rem}.job.active{font-weight:600}
     .empty{color:#5d6e78;padding:.8rem 0}.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+    @media(prefers-reduced-motion:reduce){.update-job-status.active::before,.job.active::before{animation:none}}
     @media(max-width:600px){
       :root{--content-gutter:.8rem}
       main{padding:var(--content-gutter)}.panel{padding:.8rem}header{padding:1rem max(var(--content-gutter),calc((100% - 1600px)/2 + var(--content-gutter)))}header h1{font-size:1.35rem}
@@ -2747,7 +2812,7 @@ void handleRoot() {
     <section class="panel" aria-labelledby="history-title">
       <h2 id="history-title">Update History</h2>
       <div class="toolbar"><button id="reset-history" class="danger" type="button">Reset Update History</button></div>
-      <div id="jobs"><div class="empty">Loading …</div></div>
+      <div id="jobs" role="region" aria-label="Firmware update jobs"><div class="empty">Loading …</div></div>
     </section>
     <section class="panel" aria-labelledby="backup-title">
       <h2 id="backup-title">Configuration Backups</h2>
@@ -2823,11 +2888,15 @@ void handleRoot() {
     let backupDownloadInProgress=false;
     let backupProgressHideTimer=null;
     let backupStoreReady=false;
+    let lastUpdateHistoryReady=true;
     let fwInstallStatusMessage='';
     let fwInstallRequestPending=false;
     let fwInstallPendingUntil=0;
     let fwCheckRequestPendingUntil=0;
     const fwInstallBusyStates=['downloading','verifying','flashing','restartPending'];
+    const activeUpdateStates=['queued','validating','starting','running','verifying'];
+    const updateStatusMaxAgeMs=1*24*60*60*1000;
+    const announcedUpdateStatuses=new Map();
     async function api(url,options){
       const response=await fetch(url,options);
       const text=await response.text();
@@ -2973,6 +3042,48 @@ void handleRoot() {
         update_available:'Update available',checking:'Check running',updating:'Update running'};
       return names[value]||value||'Unknown';
     }
+    function isActiveUpdateState(state){
+      return activeUpdateStates.includes(state);
+    }
+    function updateJobStateText(state){
+      const names={queued:'Waiting in the update queue',validating:'Checking device',
+        starting:'Requesting firmware update',running:'Device restarting / update in progress',
+        verifying:'Verifying installed firmware version',succeeded:'Update successful',
+        failed:'Update failed',cancelled:'Update cancelled'};
+      return names[state]||'Update status unavailable';
+    }
+    function updateJobText(job){
+      const name=updateJobStateText(job.state);
+      return name+(job.message?' — '+job.message:'');
+    }
+    function updateVersionChange(job){
+      const source=job.sourceVersion||(isActiveUpdateState(job.state)
+        ?(job.state==='validating'||job.state==='starting'
+          ?'Checking installed version…':'Source version pending')
+        :'Unknown source version');
+      return source+' → '+job.targetVersion;
+    }
+    function shouldShowUpdateJobStatus(job){
+      if(isActiveUpdateState(job.state))return true;
+      const updatedMs=Number(job.updatedMs);
+      if(!Number.isFinite(updatedMs)||updatedMs<=0)return false;
+      const elapsed=((Number(systemData.uptimeMs)||0)-updatedMs)>>>0;
+      return elapsed<updateStatusMaxAgeMs;
+    }
+    function latestUpdateJobForDevice(deviceId){
+      for(let index=jobs.length-1;index>=0;index--){
+        if(jobs[index].deviceId===deviceId){
+          return shouldShowUpdateJobStatus(jobs[index])?jobs[index]:null;
+        }
+      }
+      return null;
+    }
+    function shouldAnnounceUpdateJob(job){
+      const signature=String(job.state)+'\n'+String(job.message||'');
+      if(announcedUpdateStatuses.get(job.id)===signature)return false;
+      announcedUpdateStatuses.set(job.id,signature);
+      return true;
+    }
     function firmwareInstallStatusText(state){
       const progress=Math.round(Math.max(0,Math.min(100,
         Number(systemData.firmwareUpdateInstallProgress)||0)));
@@ -3011,8 +3122,7 @@ void handleRoot() {
       renderBle();
     }
     function pendingUpdateForDevice(deviceId){
-      return jobs.some(job=>job.deviceId===deviceId&&
-        ['queued','validating','starting','running','verifying'].includes(job.state));
+      return jobs.some(job=>job.deviceId===deviceId&&isActiveUpdateState(job.state));
     }
     function bulkUpdateTarget(device,channel){
       if(!device||device.reachability!=='online'||device.state!=='update_available')return '';
@@ -3136,6 +3246,17 @@ void handleRoot() {
         available.textContent=versions.join(' / ')||'—';
         const state=makeCell(row,'','Status');
         addPill(state,stateText(device.state),device.state==='error'||device.reachability==='offline'?'error':device.state==='update_available'?'available':device.reachability==='online'?'online':'');
+        const updateJob=latestUpdateJobForDevice(device.id);
+        if(updateJob){
+          const jobStatus=document.createElement('span');
+          const active=isActiveUpdateState(updateJob.state);
+          jobStatus.className='update-job-status '+updateJob.state+(active?' active':'');
+          jobStatus.setAttribute('role','status');
+          jobStatus.setAttribute('aria-live',shouldAnnounceUpdateJob(updateJob)?'polite':'off');
+          jobStatus.setAttribute('aria-busy',active?'true':'false');
+          jobStatus.textContent=updateJobText(updateJob);
+          state.appendChild(jobStatus);
+        }
         makeCell(row,ageText(device.lastCheckMs),'Last Check');
         const actions=makeCell(row,'','Actions');
         const buttonGroup=document.createElement('div');buttonGroup.className='button-group';
@@ -3201,7 +3322,8 @@ void handleRoot() {
         if(!history.length){detail.append(' — No update jobs.')}
         history.forEach(job=>{
           const item=document.createElement('div');
-          item.textContent='#'+job.id+' · '+job.targetVersion+' ('+job.channel+') · '+job.state+(job.message?' — '+job.message:'');
+          item.textContent='#'+job.id+' · '+updateVersionChange(job)+' ('+
+            job.channel+') · '+updateJobText(job);
           detail.appendChild(item);
         });
         detailCell.appendChild(detail);detailRow.appendChild(detailCell);
@@ -3312,16 +3434,31 @@ void handleRoot() {
     function renderJobs(){
       jobsPanel.replaceChildren();
       const resetHistoryButton=document.getElementById('reset-history');
-      const hasOpenJobs=jobs.some(job=>['queued','validating','starting','running','verifying'].includes(job.state));
+      const hasOpenJobs=jobs.some(job=>isActiveUpdateState(job.state));
       resetHistoryButton.disabled=!systemData.updateReady||!jobs.length||hasOpenJobs;
-      if(!systemData.updateReady){jobsPanel.textContent='Update history is unavailable; new update actions are disabled.';return}
-      if(!jobs.length){jobsPanel.innerHTML='<div class="empty">No update jobs yet.</div>';return}
+      if(!systemData.updateReady){
+        const warning=document.createElement('div');
+        warning.className='update-history-warning';
+        warning.setAttribute('role','status');
+        warning.setAttribute('aria-live',
+          lastUpdateHistoryReady?'polite':'off');
+        warning.textContent='Update history could not be saved or loaded; new update actions are disabled. Any job statuses shown below may not have been persisted.';
+        jobsPanel.appendChild(warning);
+      }
+      lastUpdateHistoryReady=Boolean(systemData.updateReady);
+      if(!jobs.length){
+        announcedUpdateStatuses.clear();
+        const empty=document.createElement('div');empty.className='empty';
+        empty.textContent=systemData.updateReady?'No update jobs yet.':'No update job status is available.';
+        jobsPanel.appendChild(empty);return;
+      }
       jobs.forEach(job=>{
-        const active=['queued','validating','starting','running','verifying'].includes(job.state);
-        const item=document.createElement('div');item.className=active?'job active':'job';
+        const active=isActiveUpdateState(job.state);
+        const item=document.createElement('div');item.className='job '+job.state+(active?' active':'');
         item.setAttribute('aria-busy',active?'true':'false');
         const description=document.createElement('span');
-        description.textContent='#'+job.id+' · '+job.deviceLabel+' · '+job.targetVersion+' ('+job.channel+') · '+job.state+(job.message?' — '+job.message:'');
+        description.textContent='#'+job.id+' · '+(job.deviceLabel||job.deviceId||'Unknown device')+
+          ' · '+updateVersionChange(job)+' ('+job.channel+') · '+updateJobText(job);
         item.appendChild(description);
         if(job.state==='queued'){
           const cancelButton=makeButton('Cancel',()=>cancelUpdate(job.id),
@@ -3765,7 +3902,7 @@ void handleRoot() {
       }
       const firmwareSelfCheckActive=fwCheckRequestPendingUntil>now||
         systemData.firmwareUpdateCheckState==='checking';
-      const active=jobs.some(job=>['queued','validating','starting','running','verifying'].includes(job.state))||
+      const active=jobs.some(job=>isActiveUpdateState(job.state))||
         backupJobs.some(job=>['creating','restarting','reconnecting','downloading','validating','ready_for_export','exporting'].includes(job.state))||
         devices.some(device=>device.state==='checking'||device.state==='updating')||
         bleData.state==='scanning'||bleData.autoScanEnabled||

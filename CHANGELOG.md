@@ -8,6 +8,19 @@ Notable changes are recorded here.
   device list and generation filter. Devices without a recognized Shelly
   generation value remain in the Gen2+ compatibility family and are labeled
   as unknown.
+- Show per-device firmware update phases from the persisted update jobs in
+  the device list and update history. Failures, verification retries,
+  completion, cancellation, and update-history persistence problems remain
+  visible without presenting an unverified percentage.
+- After confirming the installed target firmware version, refresh firmware
+  availability so newer stable or beta releases remain visible. A failed
+  follow-up check no longer turns a confirmed installation into a failed
+  update job.
+- Show firmware updates as source-to-target version changes in device and
+  central update history. Existing update-history entries remain readable and
+  display an unknown source version rather than an invented one.
+- Hide the per-device update status message after seven days; update history
+  remains available in the device details and central history.
 
 ## 2.1.0
 

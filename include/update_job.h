@@ -27,6 +27,7 @@ struct UpdateJob {
   std::string deviceId;
   std::string deviceIp;
   std::string deviceLabel;
+  std::string sourceVersion;
   std::string targetVersion;
   std::string channel;
   uint32_t backupId = 0;

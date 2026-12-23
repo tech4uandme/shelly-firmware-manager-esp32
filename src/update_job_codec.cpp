@@ -3,7 +3,8 @@
 namespace sfm {
 namespace {
 
-static constexpr uint8_t UPDATE_SCHEMA_VERSION = 1;
+static constexpr uint8_t UPDATE_SCHEMA_VERSION = 2;
+static constexpr uint8_t MIN_SUPPORTED_SCHEMA_VERSION = 1;
 
 bool readString(JsonVariantConst value, std::string& output, bool required = false) {
   if (value.isUnbound()) return !required;
@@ -33,7 +34,9 @@ bool decodeUpdateJobs(const char* json, size_t length, std::vector<UpdateJob>& j
     error = UpdateStoreError::InvalidDocument;
     return false;
   }
-  if (document["schemaVersion"].as<uint8_t>() != UPDATE_SCHEMA_VERSION) {
+  const uint8_t schemaVersion = document["schemaVersion"].as<uint8_t>();
+  if (schemaVersion < MIN_SUPPORTED_SCHEMA_VERSION ||
+      schemaVersion > UPDATE_SCHEMA_VERSION) {
     error = UpdateStoreError::UnsupportedVersion;
     return false;
   }
@@ -62,6 +65,7 @@ bool decodeUpdateJobs(const char* json, size_t length, std::vector<UpdateJob>& j
     if (!job.id || !readString(item["deviceId"], job.deviceId, true) ||
         !readString(item["deviceIp"], job.deviceIp, true) ||
         !readString(item["deviceLabel"], job.deviceLabel) ||
+        !readString(item["sourceVersion"], job.sourceVersion) ||
         !readString(item["targetVersion"], job.targetVersion, true) ||
         !readString(item["channel"], job.channel, true) ||
         !readString(item["message"], job.message) ||
@@ -105,6 +109,7 @@ bool encodeUpdateJobs(const std::vector<UpdateJob>& jobs, uint32_t nextId,
     item["deviceId"] = job.deviceId;
     item["deviceIp"] = job.deviceIp;
     item["deviceLabel"] = job.deviceLabel;
+    if (!job.sourceVersion.empty()) item["sourceVersion"] = job.sourceVersion;
     item["targetVersion"] = job.targetVersion;
     item["channel"] = job.channel;
     item["generation"] = generationName(job.generation);

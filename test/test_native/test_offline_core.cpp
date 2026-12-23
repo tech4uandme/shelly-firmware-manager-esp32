@@ -14,6 +14,7 @@
 #include "device_store_codec.h"
 #include "firmware_check_schedule.h"
 #include "shelly_adapter.h"
+#include "update_job_codec.h"
 
 using namespace sfm;
 
@@ -209,6 +210,84 @@ void test_discovery_merge_preserves_unknown_and_updates_known_hardware_generatio
   TEST_ASSERT_TRUE(upsertDiscoveredDevice(devices, discovered, index));
   TEST_ASSERT_EQUAL(HardwareGeneration::Gen4,
                     devices[index].hardwareGeneration);
+}
+
+void test_update_job_codec_migrates_schema_v1_without_inventing_source_version() {
+  const char legacy[] =
+    "{\"schemaVersion\":1,\"nextId\":8,\"jobs\":[{"
+    "\"id\":7,\"deviceId\":\"shelly-1\",\"deviceIp\":\"192.168.1.10\","
+    "\"deviceLabel\":\"Kitchen\",\"targetVersion\":\"2.2.3\","
+    "\"channel\":\"stable\",\"generation\":\"gen2+\","
+    "\"state\":\"succeeded\",\"message\":\"Installed\","
+    "\"createdMs\":10,\"updatedMs\":20,\"startedMs\":15}]}";
+  std::vector<UpdateJob> jobs;
+  uint32_t nextId = 0;
+  UpdateStoreError error = UpdateStoreError::None;
+
+  TEST_ASSERT_TRUE(decodeUpdateJobs(legacy, sizeof(legacy) - 1, jobs, nextId,
+                                    error));
+  TEST_ASSERT_EQUAL(UpdateStoreError::None, error);
+  TEST_ASSERT_EQUAL_UINT32(8, nextId);
+  TEST_ASSERT_EQUAL_UINT(1, jobs.size());
+  TEST_ASSERT_TRUE(jobs[0].sourceVersion.empty());
+  TEST_ASSERT_EQUAL_STRING("2.2.3", jobs[0].targetVersion.c_str());
+  TEST_ASSERT_EQUAL(UpdateJobState::Succeeded, jobs[0].state);
+  TEST_ASSERT_EQUAL_STRING("Installed", jobs[0].message.c_str());
+  TEST_ASSERT_EQUAL_UINT32(10, jobs[0].createdMs);
+  TEST_ASSERT_EQUAL_UINT32(20, jobs[0].updatedMs);
+
+  JsonDocument encoded;
+  TEST_ASSERT_TRUE(encodeUpdateJobs(jobs, nextId, encoded));
+  TEST_ASSERT_EQUAL_UINT8(2, encoded["schemaVersion"].as<uint8_t>());
+  TEST_ASSERT_TRUE(encoded["jobs"][0]["sourceVersion"].isUnbound());
+}
+
+void test_update_job_codec_roundtrips_source_and_target_versions() {
+  UpdateJob job;
+  job.id = 1;
+  job.deviceId = "shelly-1";
+  job.deviceIp = "192.168.1.10";
+  job.deviceLabel = "Kitchen";
+  job.sourceVersion = "2.2.2";
+  job.targetVersion = "2.2.3";
+  job.channel = "stable";
+  job.generation = Generation::Gen2Plus;
+  job.state = UpdateJobState::Succeeded;
+  job.message = "Installed";
+  job.createdMs = 10;
+  job.updatedMs = 20;
+  std::vector<UpdateJob> jobs(1, job);
+  JsonDocument encoded;
+  TEST_ASSERT_TRUE(encodeUpdateJobs(jobs, 2, encoded));
+
+  std::vector<char> json(measureJson(encoded) + 1);
+  const size_t length = serializeJson(encoded, json.data(), json.size());
+  std::vector<UpdateJob> decoded;
+  uint32_t nextId = 0;
+  UpdateStoreError error = UpdateStoreError::None;
+  TEST_ASSERT_TRUE(decodeUpdateJobs(json.data(), length, decoded, nextId,
+                                    error));
+  TEST_ASSERT_EQUAL(UpdateStoreError::None, error);
+  TEST_ASSERT_EQUAL_UINT32(2, nextId);
+  TEST_ASSERT_EQUAL_UINT(1, decoded.size());
+  TEST_ASSERT_EQUAL_STRING("2.2.2", decoded[0].sourceVersion.c_str());
+  TEST_ASSERT_EQUAL_STRING("2.2.3", decoded[0].targetVersion.c_str());
+}
+
+void test_update_job_codec_rejects_non_string_source_version() {
+  const char invalid[] =
+    "{\"schemaVersion\":2,\"nextId\":2,\"jobs\":[{"
+    "\"id\":1,\"deviceId\":\"shelly-1\",\"deviceIp\":\"192.168.1.10\","
+    "\"targetVersion\":\"2.2.3\",\"sourceVersion\":222,"
+    "\"channel\":\"stable\",\"generation\":\"gen2+\","
+    "\"state\":\"queued\",\"createdMs\":10,\"updatedMs\":10}]}";
+  std::vector<UpdateJob> jobs;
+  uint32_t nextId = 0;
+  UpdateStoreError error = UpdateStoreError::None;
+
+  TEST_ASSERT_FALSE(decodeUpdateJobs(invalid, sizeof(invalid) - 1, jobs,
+                                     nextId, error));
+  TEST_ASSERT_EQUAL(UpdateStoreError::InvalidDocument, error);
 }
 
 void test_backup_filename_is_portable_bounded_and_has_one_zip_suffix() {
@@ -505,6 +584,9 @@ int main() {
   RUN_TEST(test_gen2_device_info_keeps_compatibility_for_unknown_generation_values);
   RUN_TEST(test_device_store_codec_migrates_missing_hardware_generation_and_roundtrips);
   RUN_TEST(test_discovery_merge_preserves_unknown_and_updates_known_hardware_generation);
+  RUN_TEST(test_update_job_codec_migrates_schema_v1_without_inventing_source_version);
+  RUN_TEST(test_update_job_codec_roundtrips_source_and_target_versions);
+  RUN_TEST(test_update_job_codec_rejects_non_string_source_version);
   RUN_TEST(test_backup_filename_is_portable_bounded_and_has_one_zip_suffix);
   RUN_TEST(test_backup_metadata_v1_migrates_with_safe_filename_fallback);
   RUN_TEST(test_backup_metadata_v2_persists_filename);
