@@ -2664,6 +2664,12 @@ void handleRoot() {
     @media(prefers-reduced-motion:reduce){.backup-progress.is-busy .backup-progress-indicator,.backup-progress.is-busy .backup-progress-track span{animation:none}}
     .button-group{display:flex;flex-wrap:wrap;gap:.3rem}.button-group button{font-size:.9rem;padding:.35rem .55rem}
     .button-group button.icon-button{min-width:2.4rem;padding:.35rem .5rem;text-align:center;white-space:nowrap}
+    .wifi-actions{display:grid;grid-template-columns:repeat(6,2.4rem);gap:.3rem;justify-content:end}
+    .wifi-action-slot{display:inline-flex;justify-content:center}
+    .wifi-action-placeholder{display:block;width:2.4rem;height:2.4rem}
+    .action-legend{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.35rem .85rem;margin:.5rem 0 .75rem;padding:0;list-style:none}
+    .action-legend li{display:flex;align-items:center;gap:.3rem;color:#43535d;font-size:.85rem}
+    .action-legend-icon{width:1.35rem;text-align:center;font-weight:600;color:#123b52}
     .primary{background:#126287;color:#fff;border-color:#126287}.danger{color:#8e2020}
     .toolbar,.filters,.add-form{display:flex;flex-wrap:wrap;gap:.5rem;align-items:center}.toolbar{margin:.75rem 0}
     .backup-restore{margin:1rem 0;padding:1rem;border:1px solid #dce3e8;border-radius:.5rem;background:#f8fafb}
@@ -2726,6 +2732,11 @@ void handleRoot() {
       tbody>tr:not(.details)>td:last-child::before{display:block;margin-bottom:.35rem}
       .button-group{gap:.4rem}.button-group button{max-width:100%;overflow-wrap:anywhere}
       .button-group button.icon-button{max-width:none;overflow-wrap:normal}
+      .wifi-actions{grid-template-columns:repeat(6,minmax(0,1fr));gap:.3rem}
+      .wifi-actions button.icon-button{min-width:0;width:100%;padding:.35rem .15rem}
+      .wifi-action-placeholder{width:100%;height:2.4rem}
+      .action-legend{gap:.3rem .65rem}
+      .action-legend li{font-size:.8rem}
       tbody>tr.details{display:block}
       tbody>tr.details>td{display:block;padding:.65rem}
     }
@@ -2793,6 +2804,13 @@ void handleRoot() {
           <button id="bulk-update" class="primary" type="button">Update Selected</button>
           <span id="bulk-count" class="muted" role="status" aria-live="polite"></span>
         </div>
+        <ul class="action-legend" aria-label="Wi-Fi action legend">
+          <li><span class="action-legend-icon" aria-hidden="true">↻</span>Check firmware</li>
+          <li><span class="action-legend-icon" aria-hidden="true">▣</span>Create backup</li>
+          <li><span class="action-legend-icon" aria-hidden="true">×</span>Remove device</li>
+          <li><span class="action-legend-icon" aria-hidden="true">⇧</span>Update firmware</li>
+          <li><span class="action-legend-icon" aria-hidden="true">ⓘ</span>Device details</li>
+        </ul>
         <div id="wifi-list" class="table-wrap device-list"><div class="empty">Loading device list …</div></div>
       </div>
     </details>
@@ -2909,6 +2927,30 @@ void handleRoot() {
         throw error;
       }
       return data;
+    }
+    async function updateBackupCapability(device){
+      const current=device.backupCapability;
+      if(current&&current.status&&current.status!=='unknown')return current;
+      if(!device.id)return {status:'unknown',message:'Device ID is unavailable'};
+      try{
+        const capability=await api('/api/backups/capability?deviceId='+
+          encodeURIComponent(device.id));
+        if(capability&&typeof capability.status==='string')return capability;
+        return {status:'unknown',message:'Capability check returned no status'};
+      }catch(error){
+        return {status:'unknown',message:'Capability check failed: '+error.message};
+      }
+    }
+    function backupCapabilityDeviceList(targets){
+      const entries=targets.map(target=>{
+        const name=target.device.label||target.device.id||target.device.ip;
+        const message=target.backupCapability.message;
+        return message&&target.backupCapability.status!=='supported'
+          ?name+' ('+message+')':name;
+      });
+      return entries.length>10
+        ?entries.slice(0,10).join(', ')+' and '+(entries.length-10)+' more'
+        :entries.join(', ')||'None';
     }
     function setNotice(message,isError,isBusy){
       notice.textContent=message;
@@ -3259,11 +3301,23 @@ void handleRoot() {
         }
         makeCell(row,ageText(device.lastCheckMs),'Last Check');
         const actions=makeCell(row,'','Actions');
-        const buttonGroup=document.createElement('div');buttonGroup.className='button-group';
+        const buttonGroup=document.createElement('div');buttonGroup.className='button-group wifi-actions';
+        const appendActionSlot=(content)=>{
+          const slot=document.createElement('span');
+          slot.className='wifi-action-slot';
+          if(content)slot.appendChild(content);
+          buttonGroup.appendChild(slot);
+        };
+        const appendActionPlaceholder=()=>{
+          const placeholder=document.createElement('span');
+          placeholder.className='wifi-action-placeholder';
+          placeholder.setAttribute('aria-hidden','true');
+          appendActionSlot(placeholder);
+        };
         const checkButton=makeIconButton('↻','Check firmware',()=>checkDevice(index),
           {message:'Checking firmware status …'});
         checkButton.disabled=bulkCheckRunning||bulkUpdateRunning||device.state==='updating';
-        buttonGroup.appendChild(checkButton);
+        appendActionSlot(checkButton);
         const backupButton=makeIconButton('▣','Create backup',()=>createBackup(device),
           {message:'Checking backup capability …'});
         const backupCapability=device.backupCapability||{};
@@ -3288,23 +3342,27 @@ void handleRoot() {
           backupWrapper.setAttribute('aria-label','Create backup unavailable. '+tooltip);
         }
         backupWrapper.appendChild(backupButton);
-        buttonGroup.appendChild(backupWrapper);
+        appendActionSlot(backupWrapper);
         const removeButton=makeIconButton('×','Remove Wi-Fi device',()=>removeWifiDevice(device),
           {message:'Removing Wi-Fi device …'});
         removeButton.className='danger';
         removeButton.disabled=bulkCheckRunning||bulkUpdateRunning||device.state==='updating';
-        buttonGroup.appendChild(removeButton);
-        if(device.state==='update_available'&&device.reachability==='online'){
-          if(device.availableStable&&device.availableStable!==device.firmware){
-            const stableButton=makeIconButton('⇧','Update stable firmware',()=>queueUpdate(index,'stable',device.availableStable,device),
-              {message:'Preparing stable update …'});
-            buttonGroup.appendChild(stableButton);
-          }
-          if(device.availableBeta&&device.availableBeta!==device.firmware){
-            const betaButton=makeIconButton('⇧','Update beta firmware',()=>queueUpdate(index,'beta',device.availableBeta,device),
-              {message:'Preparing beta update …'});
-            buttonGroup.appendChild(betaButton);
-          }
+        appendActionSlot(removeButton);
+        if(device.state==='update_available'&&device.reachability==='online'&&
+           device.availableStable&&device.availableStable!==device.firmware){
+          const stableButton=makeIconButton('⇧','Update stable firmware',()=>queueUpdate(index,'stable',device.availableStable,device),
+            {message:'Preparing stable update …'});
+          appendActionSlot(stableButton);
+        }else{
+          appendActionPlaceholder();
+        }
+        if(device.state==='update_available'&&device.reachability==='online'&&
+           device.availableBeta&&device.availableBeta!==device.firmware){
+          const betaButton=makeIconButton('⇧','Update beta firmware',()=>queueUpdate(index,'beta',device.availableBeta,device),
+            {message:'Preparing beta update …'});
+          appendActionSlot(betaButton);
+        }else{
+          appendActionPlaceholder();
         }
         const detailRow=document.createElement('tr');detailRow.className='details';detailRow.hidden=true;
         const detailCell=document.createElement('td');detailCell.colSpan=9;
@@ -3329,7 +3387,7 @@ void handleRoot() {
         detailCell.appendChild(detail);detailRow.appendChild(detailCell);
         const toggle=makeIconButton('ⓘ',detailRow.hidden?'Show device details':'Hide device details',
           ()=>toggleWifiDetails(detailKey));
-        buttonGroup.appendChild(toggle);
+        appendActionSlot(toggle);
         actions.replaceChildren(buttonGroup);
         body.appendChild(row);body.appendChild(detailRow);
       });
@@ -3962,7 +4020,22 @@ void handleRoot() {
     async function queueUpdate(index,channel,version,device){
       if(bulkUpdateRunning)return;
       const name=device.label||device.id||device.ip;
-      if(!confirm('Explicitly confirm firmware update?\n\nDevice: '+name+'\nVersion: '+version+' ('+channel+')\n\nThe job will be added to the serial update queue.'))return;
+      setNotice('Checking backup capability …',false,true);
+      const backupCapability=await updateBackupCapability(device);
+      const backupNotice=backupCapability.status==='supported'
+        ?'Configuration backup is supported for this device. No backup will be created automatically; to create one, cancel and use Create backup separately before updating.'
+        :backupCapability.status==='unsupported'
+          ?'Configuration backup is not supported for this device. No backup will be created.'
+          :'Backup capability is unknown or could not be verified ('+
+            (backupCapability.message||backupCapability.status)+
+            '). No backup will be created automatically.';
+      setNotice('Backup capability checked; review the update confirmation.',false);
+      if(!confirm('Explicitly confirm firmware update?\n\nDevice: '+name+
+        '\nVersion: '+version+' ('+channel+')\n\n'+backupNotice+
+        '\n\nThe job will be added to the serial update queue.')){
+        setNotice('Update cancelled. No job was queued and no backup was created.',false);
+        return;
+      }
       setNotice('Saving update job …',false);
       try{
         await api('/api/update',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -3988,9 +4061,31 @@ void handleRoot() {
       const list=names.length>10
         ?names.slice(0,10).join(', ')+' and '+(names.length-10)+' more'
         :names.join(', ');
+      setNotice('Checking backup capability for selected devices …',false,true);
+      const capabilityTargets=await Promise.all(targets.map(async target=>({
+        ...target,backupCapability:await updateBackupCapability(target.device)
+      })));
+      const supported=capabilityTargets.filter(target=>
+        target.backupCapability.status==='supported');
+      const unsupported=capabilityTargets.filter(target=>
+        target.backupCapability.status==='unsupported');
+      const unverified=capabilityTargets.filter(target=>
+        target.backupCapability.status!=='supported'&&
+        target.backupCapability.status!=='unsupported');
+      setNotice('Backup capability checked; review the bulk update confirmation.',false);
       if(!confirm('Explicitly confirm bulk firmware update?\n\nChannel: '+channel+
         '\nDevices ('+targets.length+'): '+list+
-        '\n\nThe jobs will be added to the serial update queue one after another.'))return;
+        '\n\nBackup capability — supported ('+supported.length+'): '+
+        backupCapabilityDeviceList(supported)+
+        '\nNot supported ('+unsupported.length+'): '+
+        backupCapabilityDeviceList(unsupported)+
+        '\nUnknown / not verified ('+unverified.length+'): '+
+        backupCapabilityDeviceList(unverified)+
+        '\n\nNo configuration backups will be created automatically. To create backups, cancel and use Create backup separately before updating.'+
+        '\n\nThe jobs will be added to the serial update queue one after another.')){
+        setNotice('Bulk update cancelled. No jobs were queued and no backups were created.',false);
+        return;
+      }
       bulkUpdateRunning=true;
       updateBulkControls();
       renderWifi();

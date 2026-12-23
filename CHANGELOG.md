@@ -2,7 +2,7 @@
 
 Notable changes are recorded here.
 
-## Unreleased
+## 2.1.1
 
 - Show recognized Gen1, Gen2, Gen3, and Gen4 hardware generations in the Wi-Fi
   device list and generation filter. Devices without a recognized Shelly
@@ -19,7 +19,13 @@ Notable changes are recorded here.
 - Show firmware updates as source-to-target version changes in device and
   central update history. Existing update-history entries remain readable and
   display an unknown source version rather than an invented one.
-- Hide the per-device update status message after seven days; update history
+- Show backup capability for selected devices in single- and bulk-update
+  confirmations. No configuration backup is created automatically; unknown
+  capabilities remain clearly marked without preventing an update.
+- Add a responsive Wi-Fi action legend and fixed action slots so device
+  details stay at the right edge whether or not firmware updates are
+  available.
+- Hide the per-device update status message after one day; update history
   remains available in the device details and central history.
 
 ## 2.1.0
