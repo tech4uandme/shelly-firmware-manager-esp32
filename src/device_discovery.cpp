@@ -56,6 +56,9 @@ void mergeKnownFields(Device& target, const Device& source) {
   }
   if (target.availableChannel.empty()) target.availableChannel = source.availableChannel;
   if (target.generation == Generation::Auto) target.generation = source.generation;
+  if (target.hardwareGeneration == HardwareGeneration::Unknown) {
+    target.hardwareGeneration = source.hardwareGeneration;
+  }
   if (!target.lastSeenMs) target.lastSeenMs = source.lastSeenMs;
   if (!target.lastUpdatedMs) target.lastUpdatedMs = source.lastUpdatedMs;
   if (target.firmwareStatus == FirmwareStatus::Unknown) {
@@ -68,6 +71,9 @@ void applyDiscovery(Device& target, const Device& discovered) {
   target.mac = discovered.mac.empty() ? target.mac : discovered.mac;
   target.ip = discovered.ip;
   target.generation = discovered.generation;
+  if (discovered.hardwareGeneration != HardwareGeneration::Unknown) {
+    target.hardwareGeneration = discovered.hardwareGeneration;
+  }
   if (!discovered.model.empty()) target.model = discovered.model;
   if (!discovered.firmware.empty()) target.firmware = discovered.firmware;
   if (!discovered.availableFirmware.empty()) {

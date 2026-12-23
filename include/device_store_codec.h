@@ -10,7 +10,7 @@
 
 namespace sfm {
 
-static constexpr uint8_t DEVICE_SCHEMA_VERSION = 3;
+static constexpr uint8_t DEVICE_SCHEMA_VERSION = 4;
 static constexpr size_t MAX_STORED_DEVICES = MAX_MANAGED_DEVICES;
 
 enum class StoreError : uint8_t {

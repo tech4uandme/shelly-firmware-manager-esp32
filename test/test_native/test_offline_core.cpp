@@ -10,7 +10,10 @@
 #include "backup_transport.h"
 #include "blu_ota_decision.h"
 #include "bthome_decoder.h"
+#include "device_discovery.h"
+#include "device_store_codec.h"
 #include "firmware_check_schedule.h"
+#include "shelly_adapter.h"
 
 using namespace sfm;
 
@@ -111,6 +114,101 @@ void test_bluetooth_model_decisions_are_local() {
   TEST_ASSERT_EQUAL(BluOtaDecisionStatus::NotSupported, known.status);
   TEST_ASSERT_NULL(unknown.model);
   TEST_ASSERT_EQUAL(BluOtaDecisionStatus::ResearchRequired, unknown.status);
+}
+
+void test_gen2_device_info_reads_only_supported_integer_generations() {
+  const char* payloads[] = {
+    "{\"id\":\"shellyplus1-abc\",\"model\":\"SNSW-001P16EU\","
+      "\"gen\":2,\"ver\":\"1.0.0\"}",
+    "{\"id\":\"shelly1-abc\",\"model\":\"SNSW-001X16EU\","
+      "\"gen\":3,\"ver\":\"1.0.0\"}",
+    "{\"id\":\"shelly1-abc\",\"model\":\"SNSW-001X16EU\","
+      "\"gen\":4,\"ver\":\"1.0.0\"}"
+  };
+  const HardwareGeneration expected[] = {
+    HardwareGeneration::Gen2,
+    HardwareGeneration::Gen3,
+    HardwareGeneration::Gen4
+  };
+
+  for (size_t i = 0; i < sizeof(payloads) / sizeof(payloads[0]); ++i) {
+    const AdapterResult parsed = parseGen2DeviceInfo(payloads[i]);
+    TEST_ASSERT_EQUAL(DeviceError::None, parsed.error);
+    TEST_ASSERT_EQUAL(Generation::Gen2Plus, parsed.device.generation);
+    TEST_ASSERT_EQUAL(expected[i], parsed.device.hardwareGeneration);
+  }
+}
+
+void test_gen2_device_info_keeps_compatibility_for_unknown_generation_values() {
+  const char* payloads[] = {
+    "{\"id\":\"shellyplus1-abc\",\"model\":\"SNSW-001P16EU\","
+      "\"ver\":\"1.0.0\"}",
+    "{\"id\":\"shellyplus1-abc\",\"model\":\"SNSW-001P16EU\","
+      "\"gen\":\"3\",\"ver\":\"1.0.0\"}",
+    "{\"id\":\"shellyplus1-abc\",\"model\":\"SNSW-001P16EU\","
+      "\"gen\":2.5,\"ver\":\"1.0.0\"}",
+    "{\"id\":\"shellyplus1-abc\",\"model\":\"SNSW-001P16EU\","
+      "\"gen\":5,\"ver\":\"1.0.0\"}"
+  };
+
+  for (const char* payload : payloads) {
+    const AdapterResult parsed = parseGen2DeviceInfo(payload);
+    TEST_ASSERT_EQUAL(DeviceError::None, parsed.error);
+    TEST_ASSERT_EQUAL(Generation::Gen2Plus, parsed.device.generation);
+    TEST_ASSERT_EQUAL(HardwareGeneration::Unknown,
+                      parsed.device.hardwareGeneration);
+  }
+}
+
+void test_device_store_codec_migrates_missing_hardware_generation_and_roundtrips() {
+  const char legacy[] =
+    "{\"schemaVersion\":3,\"devices\":[{\"id\":\"shellyplus1-abc\","
+    "\"ip\":\"192.168.1.10\",\"generation\":\"gen2+\"}]}";
+  std::vector<Device> devices;
+  StoreError error = StoreError::None;
+
+  TEST_ASSERT_TRUE(decodeDevices(legacy, sizeof(legacy) - 1, devices, error));
+  TEST_ASSERT_EQUAL(StoreError::None, error);
+  TEST_ASSERT_EQUAL_UINT(1, devices.size());
+  TEST_ASSERT_EQUAL(HardwareGeneration::Unknown,
+                    devices[0].hardwareGeneration);
+
+  devices[0].hardwareGeneration = HardwareGeneration::Gen3;
+  JsonDocument document;
+  TEST_ASSERT_TRUE(encodeDevices(devices, document));
+  TEST_ASSERT_EQUAL(DEVICE_SCHEMA_VERSION, document["schemaVersion"].as<uint8_t>());
+  TEST_ASSERT_EQUAL_STRING("gen3",
+                           document["devices"][0]["hardwareGeneration"].as<const char*>());
+
+  std::vector<char> encoded(measureJson(document) + 1);
+  const size_t length = serializeJson(document, encoded.data(), encoded.size());
+  std::vector<Device> restored;
+  TEST_ASSERT_TRUE(decodeDevices(encoded.data(), length, restored, error));
+  TEST_ASSERT_EQUAL(StoreError::None, error);
+  TEST_ASSERT_EQUAL(HardwareGeneration::Gen3, restored[0].hardwareGeneration);
+}
+
+void test_discovery_merge_preserves_unknown_and_updates_known_hardware_generation() {
+  Device existing;
+  existing.stableId = "shellyplus1-abc";
+  existing.ip = "192.168.1.10";
+  existing.generation = Generation::Gen2Plus;
+  existing.hardwareGeneration = HardwareGeneration::Gen3;
+  std::vector<Device> devices(1, existing);
+
+  Device discovered;
+  discovered.stableId = existing.stableId;
+  discovered.ip = existing.ip;
+  discovered.generation = Generation::Gen2Plus;
+  size_t index = 0;
+  TEST_ASSERT_TRUE(upsertDiscoveredDevice(devices, discovered, index));
+  TEST_ASSERT_EQUAL(HardwareGeneration::Gen3,
+                    devices[index].hardwareGeneration);
+
+  discovered.hardwareGeneration = HardwareGeneration::Gen4;
+  TEST_ASSERT_TRUE(upsertDiscoveredDevice(devices, discovered, index));
+  TEST_ASSERT_EQUAL(HardwareGeneration::Gen4,
+                    devices[index].hardwareGeneration);
 }
 
 void test_backup_filename_is_portable_bounded_and_has_one_zip_suffix() {
@@ -403,6 +501,10 @@ int main() {
   RUN_TEST(test_bthome_decoder_rejects_malformed_and_encrypted_packets);
   RUN_TEST(test_firmware_schedule_has_no_external_service_dependency);
   RUN_TEST(test_bluetooth_model_decisions_are_local);
+  RUN_TEST(test_gen2_device_info_reads_only_supported_integer_generations);
+  RUN_TEST(test_gen2_device_info_keeps_compatibility_for_unknown_generation_values);
+  RUN_TEST(test_device_store_codec_migrates_missing_hardware_generation_and_roundtrips);
+  RUN_TEST(test_discovery_merge_preserves_unknown_and_updates_known_hardware_generation);
   RUN_TEST(test_backup_filename_is_portable_bounded_and_has_one_zip_suffix);
   RUN_TEST(test_backup_metadata_v1_migrates_with_safe_filename_fallback);
   RUN_TEST(test_backup_metadata_v2_persists_filename);

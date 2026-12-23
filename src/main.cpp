@@ -502,6 +502,9 @@ void applyDeviceInfo(sfm::Device& device, const sfm::AdapterResult& parsed) {
   device.model = parsed.device.model;
   device.firmware = parsed.device.firmware.empty() ? device.firmware : parsed.device.firmware;
   device.generation = parsed.device.generation;
+  if (parsed.device.hardwareGeneration != sfm::HardwareGeneration::Unknown) {
+    device.hardwareGeneration = parsed.device.hardwareGeneration;
+  }
   device.reachability = sfm::Reachability::Online;
   device.lastSeenMs = millis();
   device.lastError = sfm::DeviceError::None;
@@ -1372,6 +1375,7 @@ void handleDevices() {
     const sfm::Device& d = app.deviceAt(i);
     JsonObject o = arr.add<JsonObject>();
     o["ip"] = d.ip; o["label"] = d.label; o["generation"] = sfm::generationName(d.generation);
+    o["hardwareGeneration"] = sfm::hardwareGenerationName(d.hardwareGeneration);
     o["id"] = d.stableId; o["mac"] = d.mac; o["model"] = d.model; o["firmware"] = d.firmware;
     o["available"] = d.availableFirmware;
     o["state"] = hasActiveUpdateForDevice(d.stableId)
@@ -2712,7 +2716,7 @@ void handleRoot() {
       <summary id="wifi-title">Wi-Fi Devices <span id="wifi-count" class="muted"></span></summary>
       <div class="device-panel-content">
         <div class="filters" aria-label="Wi-Fi device filters">
-          <label>Generation<select id="filter-generation"><option value="all">All</option><option value="auto">Automatic</option><option value="gen1">Gen1</option><option value="gen2+">Gen2+</option></select></label>
+          <label>Generation<select id="filter-generation"><option value="all">All</option><option value="auto">Automatic</option><option value="gen1">Gen1</option><option value="gen2">Gen2</option><option value="gen3">Gen3</option><option value="gen4">Gen4</option><option value="gen2+">Gen2+ (unknown)</option></select></label>
           <label>Reachability<select id="filter-reachability"><option value="all">All</option><option value="online">Reachable / Seen</option><option value="offline">Offline</option><option value="unknown">Unknown</option></select></label>
           <label>Firmware<select id="filter-update"><option value="all">All</option><option value="available">Update Available</option><option value="none">No Update Available</option></select></label>
         </div>
@@ -3058,7 +3062,14 @@ void handleRoot() {
       const reachability=document.getElementById('filter-reachability').value;
       const update=document.getElementById('filter-update').value;
       return devices.map((device,index)=>({device,index})).filter(({device})=>{
-        if(generation!=='all'&&device.generation!==generation)return false;
+        if(generation!=='all'){
+          if(['gen2','gen3','gen4'].includes(generation)){
+            if(device.hardwareGeneration!==generation)return false;
+          }else if(generation==='gen2+'){
+            if(device.generation!=='gen2+'||
+                ['gen2','gen3','gen4'].includes(device.hardwareGeneration))return false;
+          }else if(device.generation!==generation)return false;
+        }
         if(reachability!=='all'&&device.reachability!==reachability)return false;
         if(update==='available'&&device.state!=='update_available')return false;
         if(update==='none'&&device.state==='update_available')return false;
@@ -3097,7 +3108,11 @@ void handleRoot() {
         });
         selectCell.replaceChildren(checkbox);
         makeCell(row,device.label||device.id,'Device');
-        makeCell(row,device.generation,'Generation');
+        const generationLabels={gen1:'Gen1',gen2:'Gen2',gen3:'Gen3',gen4:'Gen4',
+          'gen2+':'Gen2+ (unknown)',auto:'Automatic'};
+        const generationLabel=generationLabels[device.hardwareGeneration]||
+          generationLabels[device.generation]||'Unknown';
+        makeCell(row,generationLabel,'Generation');
         const ipModel=makeCell(row,'','IP / Model');
         if(device.ip){
           ipModel.replaceChildren();

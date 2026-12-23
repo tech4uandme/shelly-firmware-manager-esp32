@@ -112,7 +112,9 @@ bool decodeDevices(const char* json, size_t length, std::vector<Device>& devices
     device.lastSeenMs = item["lastSeenMs"] | 0U;
     device.lastCheckMs = item["lastCheckMs"] | 0U;
     device.lastUpdatedMs = item["lastUpdatedMs"] | 0U;
-    const char* enumFields[] = {"generation", "state", "reachability", "lastErrorCode"};
+    const char* enumFields[] = {
+      "generation", "hardwareGeneration", "state", "reachability", "lastErrorCode"
+    };
     for (const char* field : enumFields) {
       JsonVariantConst value = item[field];
       if (!value.isUnbound() && !value.is<const char*>()) {
@@ -136,6 +138,15 @@ bool decodeDevices(const char* json, size_t length, std::vector<Device>& devices
       if (detail) {
         *detail = "device[" + std::to_string(deviceIndex) +
           "].generation is unknown: " + generation;
+      }
+      return false;
+    }
+    const char* hardwareGeneration = item["hardwareGeneration"] | "unknown";
+    if (!parseHardwareGeneration(hardwareGeneration, device.hardwareGeneration)) {
+      error = StoreError::InvalidDocument;
+      if (detail) {
+        *detail = "device[" + std::to_string(deviceIndex) +
+          "].hardwareGeneration is unknown: " + hardwareGeneration;
       }
       return false;
     }
@@ -191,6 +202,7 @@ bool encodeDevices(const std::vector<Device>& devices, JsonDocument& document) {
     item["ip"] = device.ip;
     item["label"] = device.label;
     item["generation"] = generationName(device.generation);
+    item["hardwareGeneration"] = hardwareGenerationName(device.hardwareGeneration);
     item["reachability"] = reachabilityName(device.reachability);
     item["model"] = device.model;
     item["firmware"] = device.firmware;

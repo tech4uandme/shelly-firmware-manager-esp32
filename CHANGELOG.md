@@ -2,6 +2,13 @@
 
 Notable changes are recorded here.
 
+## Unreleased
+
+- Show recognized Gen1, Gen2, Gen3, and Gen4 hardware generations in the Wi-Fi
+  device list and generation filter. Devices without a recognized Shelly
+  generation value remain in the Gen2+ compatibility family and are labeled
+  as unknown.
+
 ## 2.1.0
 
 - Show a persistent, animated backup status while the Shelly prepares the

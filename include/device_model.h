@@ -14,6 +14,13 @@ enum class Generation : uint8_t {
   Gen2Plus
 };
 
+enum class HardwareGeneration : uint8_t {
+  Unknown,
+  Gen2,
+  Gen3,
+  Gen4
+};
+
 enum class Reachability : uint8_t {
   Unknown,
   Online,
@@ -47,6 +54,7 @@ struct Device {
   std::string ip;
   std::string label;
   Generation generation = Generation::Auto;
+  HardwareGeneration hardwareGeneration = HardwareGeneration::Unknown;
   std::string model;
   std::string firmware;
   std::string availableFirmware;
@@ -81,6 +89,36 @@ inline bool parseGeneration(const char* value, Generation& generation) {
   }
   if (std::string(value) == "gen2+" || std::string(value) == "gen2plus") {
     generation = Generation::Gen2Plus;
+    return true;
+  }
+  return false;
+}
+
+inline const char* hardwareGenerationName(HardwareGeneration generation) {
+  switch (generation) {
+    case HardwareGeneration::Gen2: return "gen2";
+    case HardwareGeneration::Gen3: return "gen3";
+    case HardwareGeneration::Gen4: return "gen4";
+    default: return "unknown";
+  }
+}
+
+inline bool parseHardwareGeneration(const char* value,
+                                    HardwareGeneration& generation) {
+  if (!value || !value[0] || std::string(value) == "unknown") {
+    generation = HardwareGeneration::Unknown;
+    return true;
+  }
+  if (std::string(value) == "gen2") {
+    generation = HardwareGeneration::Gen2;
+    return true;
+  }
+  if (std::string(value) == "gen3") {
+    generation = HardwareGeneration::Gen3;
+    return true;
+  }
+  if (std::string(value) == "gen4") {
+    generation = HardwareGeneration::Gen4;
     return true;
   }
   return false;

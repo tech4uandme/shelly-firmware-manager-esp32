@@ -140,6 +140,22 @@ AdapterResult parseGen2DeviceInfo(const char* payload) {
     return parsed;
   }
   parsed.device.generation = Generation::Gen2Plus;
+  const JsonVariantConst hardwareGeneration = info["gen"];
+  if (hardwareGeneration.is<int>()) {
+    switch (hardwareGeneration.as<int>()) {
+      case 2:
+        parsed.device.hardwareGeneration = HardwareGeneration::Gen2;
+        break;
+      case 3:
+        parsed.device.hardwareGeneration = HardwareGeneration::Gen3;
+        break;
+      case 4:
+        parsed.device.hardwareGeneration = HardwareGeneration::Gen4;
+        break;
+      default:
+        break;
+    }
+  }
   return parsed;
 }
 
